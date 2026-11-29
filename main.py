@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import copy
 import csv
+import errno
 import json
 from pathlib import Path
 import random
@@ -15,6 +16,7 @@ import traceback
 import sqlite3
 import subprocess
 import time
+import uuid
 from threading import Lock
 
 from experiment_io import (
@@ -30,14 +32,15 @@ from experiment_io import (
     config_path,
     csv_values,
     digest,
-    dumps,
     file_hash,
     integer,
+    ordered_json,
     load_env,
     process_lock,
     public_config,
     record_launch,
     read_json,
+    reason_issue,
     request_model,
     stage_fingerprint,
     thinking_params,
@@ -45,49 +48,32 @@ from experiment_io import (
     worker_count,
 )
 
-MODES = {"target_only", "fine_only", "coarse_only", "multi"}
+MODES = {"fine_only", "coarse_only", "multi"}
 TARGET_SPLITS = ("train", "val", "test")
 AGENT_TOOL_CHOICE = "required"
 AGENT_THINKING = {"thinking": {"type": "disabled"}}
+RETRY_PROMPT = "The previous response was invalid. Call an available tool with valid arguments."
 MODE_STRATEGIES = {
+    "fine_only": "If additional evidence is needed, search the fine-grained graph.",
+    "coarse_only": "If additional evidence is needed, search the coarse-grained graph.",
     "multi": (
-        "若当前证据不足，优先查询粗粒度图中的邻居。若粗粒度证据仍然不足，可展开超节点或查询原始图中的邻居，获取更具体的证据。\n\n"
-        "超节点摘要可能丢失局部细节，也可能包含与目标节点无关的信息。不同粒度的证据可以互相补充，但不必同时获取。"
+        "If additional evidence is needed, prioritize coarse-grained evidence. "
+        "Explore the fine-grained graph when coarse-grained evidence is insufficient."
     ),
-    "fine_only": "若当前证据不足，仅允许查询已见原始节点（F）的邻居。禁止查询粗节点或展开超节点。",
-    "coarse_only": "若当前证据不足，仅允许查询已见超节点（C）的邻居。禁止查询原始节点或展开超节点。",
-    "target_only": "仅根据目标节点的文本属性进行分类，直接提交预测结果，不进行任何图查询。",
-}
-FINE_STRUCTURE_GUIDE = "对原始节点，node_degree 是它在原始图中的邻居数。"
-COARSE_STRUCTURE_GUIDE = (
-    "对超节点，node_degree 是它在粗图中的邻居数，community_member_count 是它包含的原始节点数，"
-    "internal_edge_density 是社区内部实际边数占可能边数的比例，external_degree_fraction 是社区成员总度数中连向社区外的比例。"
-    "coarse_edge_weight 是连接两个社区的原始边数。"
-)
-SIMILARITY_GUIDE = "similarity_to_target 是节点文本向量与目标节点文本向量的余弦相似度。"
-MEMBERSHIP_GUIDE = "same_community_as_target 表示该原始节点与目标节点是否属于同一社区。"
-STRUCTURE_GUIDES = {
-    "fine_only": FINE_STRUCTURE_GUIDE + SIMILARITY_GUIDE,
-    "coarse_only": FINE_STRUCTURE_GUIDE + COARSE_STRUCTURE_GUIDE + SIMILARITY_GUIDE + MEMBERSHIP_GUIDE,
-    "multi": FINE_STRUCTURE_GUIDE + COARSE_STRUCTURE_GUIDE + SIMILARITY_GUIDE + MEMBERSHIP_GUIDE,
 }
 
 
 def system_prompt(classes, mode):
     labels = "\n".join(f"{row['class_id']}: {row['name']}" for row in classes)
-    guide = STRUCTURE_GUIDES.get(mode)
     return (
-        "你的任务是判断目标节点所属的类别。\n\n"
-        "以目标节点自身的文本属性为主要分类依据，其他节点的信息仅用于辅助判断。"
-        "邻居节点或超节点的主题不一定与目标节点的类别一致，结构信息和语义相似度不能直接作为分类依据。\n\n"
-        "若当前证据充足，则直接提交预测结果；否则，针对尚不明确的类别寻找补充证据。避免获取无关或重复的信息。\n\n"
-        "所有决策均通过工具调用完成，不输出分析过程、解释或其他普通文本。\n\n"
-        f"候选类别：\n{labels}\n\n{MODE_STRATEGIES[mode]}"
-        + (f"\n\n{guide}" if guide else "")
+        "Your task is to classify the target node into one of the candidate classes.\n\n"
+        "Use the target node's text as the primary evidence. Other nodes provide supplementary "
+        "evidence and may have different topics from the target node.\n\n"
+        f"Predict directly when the available evidence is sufficient. {MODE_STRATEGIES[mode]}\n"
+        "Avoid unnecessary searches.\n\n"
+        "Provide a brief reason in English for each action.\n\n"
+        f"Candidate classes:\n{labels}"
     )
-
-
-FORCE_SUBMIT = "请立刻根据已有信息提交"
 
 
 class CallError(ValueError):
@@ -96,84 +82,88 @@ class CallError(ValueError):
         self.code = code
 
 
-def tool_schemas(classes, c=None):
+def tool_schemas(classes, c=None, *, mode):
     c = c or {}
-    k_schema = {
-        "type": "integer",
-        "minimum": integer(c, "AGENT_MIN_K", 1, 1),
-        "maximum": integer(c, "AGENT_MAX_K", 10, 1),
-    }
-    prediction = {"type": "string", "enum": [r["class_id"] for r in classes], "description": "预测的类别ID。"}
+    if mode not in MODES:
+        raise ValueError(f"Unknown Stage 2 mode: {mode}")
+    search_subject, center_description = {
+        "fine_only": ("fine-grained nodes", "ID of a fine-grained node (F:) seen before this round."),
+        "coarse_only": ("coarse-grained nodes", "ID of a coarse-grained node (C:) seen before this round."),
+        "multi": ("nodes", "ID of a fine-grained (F:) or coarse-grained (C:) node seen before this round."),
+    }[mode]
 
     def batch(field, description, k_description):
         return {
-            "queries": {
-                "type": "array",
-                "description": "查询列表。",
-                "minItems": 1,
-                "maxItems": integer(c, "AGENT_MAX_SEARCH_CALLS_PER_ROUND", 4, 1),
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        field: {"type": "string", "description": description},
-                        "k": {**k_schema, "description": k_description},
+            "type": "array", "minItems": 1,
+            "maxItems": integer(c, "AGENT_MAX_SEARCH_CALLS_PER_ROUND", 4, 1),
+            "items": {
+                "type": "object",
+                "properties": {
+                    field: {"type": "string", "description": description},
+                    "k": {
+                        "type": "integer",
+                        "minimum": integer(c, "AGENT_MIN_K", 1, 1),
+                        "maximum": integer(c, "AGENT_MAX_K", 10, 1),
+                        "description": k_description,
                     },
-                    "required": [field, "k"],
-                    "additionalProperties": False,
                 },
-            }
+                "required": [field, "k"], "additionalProperties": False,
+            },
         }
 
-    schemas = []
-    for name, desc, props in [
-        (
-            "search_1hop",
-            "批量查询已见节点的1-hop邻居。F:表示原始节点，C:表示超节点。优先返回未见节点，再按与目标节点的相似度排序。"
-            "Neighbors记录邻接关系，coarse_edge_weight为粗图边权，remaining为剩余候选数，Evidence为新增证据，"
-            "similarity_to_target为与目标节点的相似度，node_degree为所在图的邻居数，Budget为剩余查询预算。",
-            batch(
-                "center", "本轮开始前已见的原始节点或超节点ID；同一来源同类操作每轮仅查一次，后续轮可续取。",
-                "最多返回的邻居数。根据证据需求和节点度数选择。在同一张图上，通常距搜索起点越远，k越小。",
-            ),
-        ),
-        (
-            "expand_community",
-            "批量获取已见超节点包含的未见原始节点，按与目标节点的相似度降序返回。"
-            "Members记录成员关系，remaining为剩余候选数，Evidence为新增证据，"
-            "similarity_to_target为与目标节点的相似度，node_degree为原始图的邻居数，Budget为剩余查询预算。",
-            batch(
-                "community", "本轮开始前已见的超节点ID；同一来源同类操作每轮仅查一次，后续轮可续取。",
-                "最多返回的原始节点数，根据证据需求和超节点大小合理选择。",
-            ),
-        ),
-        (
-            "submit",
-            "提交目标节点的预测类别并结束搜索。同轮图查询不执行。",
-            {
-                "prediction": prediction,
-                "evidence_ids": {
-                    "type": "array", "items": {"type": "string"}, "maxItems": 20,
-                    "description": "可选，支持预测的已见节点ID。",
+    def schema(name, description, reason, field, definition):
+        return {
+            "type": "function",
+            "function": {
+                "name": name, "description": description,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "reason": {"type": "string", "description": reason},
+                        field: definition,
+                    },
+                    "required": ["reason", field],
+                    "additionalProperties": False,
                 },
             },
-        ),
-    ]:
-        schemas.append(
-            {
-                "type": "function",
-                "function": {
-                    "name": name,
-                    "description": desc,
-                    "parameters": {
-                        "type": "object",
-                        "properties": props,
-                        "required": ["prediction"] if name == "submit" else list(props),
-                        "additionalProperties": False,
-                    },
-                },
-            }
-        )
-    return schemas
+        }
+
+    neighbor_description = (
+        f"Retrieve 1-hop neighbors of previously seen {search_subject}, ranked by cosine "
+        "similarity to the target node. "
+    )
+    if mode == "multi":
+        neighbor_description += "F: denotes a fine-grained node and C: denotes a coarse-grained node. "
+    neighbor_description += (
+        "Previously seen nodes are referenced by ID without repeating their text. "
+        "Repeated queries retrieve the next ranked neighbors not yet returned for that center."
+    )
+    tools = [schema(
+        "search_neighbors", neighbor_description,
+        "Briefly explain what evidence is missing and why these queries may help.", "queries",
+        batch("center", center_description,
+              "Maximum number of neighbors to return, including previously seen neighbors. "
+              "Choose k according to the evidence needed and node degree. "
+              "Generally use smaller k farther from the starting point within the same graph."),
+    )]
+    if mode == "multi":
+        tools.append(schema(
+            "expand_community",
+            "Retrieve member nodes of previously seen communities, ranked by cosine similarity to "
+            "the target node. Previously seen members are referenced by ID without repeating their "
+            "text. Repeated queries retrieve the next ranked members not yet returned for that community.",
+            "Briefly explain why more detailed evidence from these communities is needed.", "queries",
+            batch("community", "ID of a community (C:) seen before this round.",
+                  "Maximum number of member nodes to return, including previously seen members. "
+                  "Choose k according to the evidence needed and community size."),
+        ))
+    tools.append(schema(
+        "predict", "Predict the class of the target node based on the available evidence and finish the task.",
+        "Briefly explain the evidence supporting the predicted class.", "prediction",
+        {"type": "string", "enum": [row["class_id"] for row in classes],
+         "description": "The predicted class ID."},
+    ))
+    return tools
 
 
 def load_search_data(folder):
@@ -430,12 +420,11 @@ def source_nodes(data, state, level, node, expand=False):
     values = data["members"][node] if expand else data[level + "_adj"][node]
     progress, key = source_progress(state, level, node, expand)
     sent = set(progress.get(key, ()))
-    seen = set(state["seen_fine" if expand or level == "fine" else "seen_coarse"])
-    return [n for n in values if n not in sent and (not expand or n not in seen)]
+    return [n for n in values if n not in sent]
 
 
 def allowed(data, state, c, decision=False):
-    tools = ["submit"]
+    tools = ["predict"]
     levels = []
     rem = remaining(state, c)
     if (
@@ -449,9 +438,8 @@ def allowed(data, state, c, decision=False):
 
     def available(kind, level, node, expand=False):
         key = f"{kind}:{level}:{node}"
-        progress, source_key = source_progress(state, level, node, expand)
-        return state["blocked"].get(key) != count_seen and (
-            source_key not in progress or bool(source_nodes(data, state, level, node, expand))
+        return state["blocked"].get(key) != count_seen and bool(
+            source_nodes(data, state, level, node, expand)
         )
 
     if mode in ("coarse_only", "multi") and any(
@@ -463,12 +451,17 @@ def allowed(data, state, c, decision=False):
     ):
         levels.append("fine")
     if levels:
-        tools.insert(0, "search_1hop")
+        tools.insert(0, "search_neighbors")
     if mode == "multi" and any(
         available("expand", "coarse", n, True) for n in state["seen_coarse"]
     ):
-        tools.insert(0, "expand_community")
+        tools.insert(-1, "expand_community")
     return tools, levels
+
+
+def request_tools(data, state, c, schemas, *, decision=False):
+    names, levels = allowed(data, state, c, decision)
+    return [tool for tool in schemas if tool["function"]["name"] in names], levels
 
 
 def state_view(data, s, c, new_refs=None):
@@ -488,7 +481,7 @@ def state_view(data, s, c, new_refs=None):
             k for k, v in s["blocked"].items() if v == len(s["seen_fine"]) + len(s["seen_coarse"])
         ),
     }
-    if tools == ["submit"]:
+    if tools == ["predict"]:
         result.pop("context_blocked_sources", None)
     result["visible_refs" if new_refs is None else "new_refs"] = (
         new_refs
@@ -500,7 +493,7 @@ def state_view(data, s, c, new_refs=None):
     return result
 
 
-def make_sample_state(data, target, mode, classes, c, counter=None):
+def make_sample_state(data, target, mode, classes, c, counter=None, *, repeat=0, schemas=None):
     home = data["mapping"][target] if mode in ("coarse_only", "multi") else None
     s = {
         "mode": mode,
@@ -535,107 +528,114 @@ def make_sample_state(data, target, mode, classes, c, counter=None):
             "community_calls": 0,
             "retrieved_chars": 0,
             "new_fine_nodes": 0,
+            "new_coarse_nodes": 0,
+            "returned_relations": 0,
+            "seen_relations": 0,
+            "duplicate_queries": 0,
+            "granularity_switches": 0,
             "target_chars": len(data["fine_texts"][target]),
         },
         "messages": [],
         "status": "running",
     }
-    target_part = {"ref": ref("fine", target), "text": data["fine_texts"][target]}
-    target_structure = (
-        evidence(data, s, "fine", target)["structure"] if mode != "target_only" else None
-    )
-    community = evidence(data, s, "coarse", home) if home is not None else None
-    if community is not None:
-        s["first_seen_step"][ref("coarse", home)] = 0
-        community_similarity = target_similarity(data, s, "coarse", home)
-        community["similarity_to_target"] = round(community_similarity, 4)
-    s["initial_evidence"] = {
-        "target": {**target_part, "structure": target_structure}, "community": community,
-    }
-    s["counts"]["initial_evidence_chars"] = len(target_part["text"]) + (
+    target_evidence = evidence(data, s, "fine", target)
+    target_degree = target_evidence["structure"]["degree"] if mode != "coarse_only" else None
+    blocks = [node_text(f"Target node {target_evidence['ref']}", target_evidence["text"],
+                        degree=target_degree)]
+    community = None
+    if home is not None:
+        community = evidence(data, s, "coarse", home)
+        community["similarity_to_target"] = target_similarity(data, s, "coarse", home)
+        s["first_seen_step"][community["ref"]] = 0
+        blocks.append(node_text(
+            f"Target community {community['ref']}", community["text"],
+            degree=community["structure"]["degree"], members=community["structure"]["size"],
+            similarity=community["similarity_to_target"],
+        ))
+    s["initial_evidence"] = {"target": target_evidence, "community": community}
+    s["counts"]["initial_evidence_chars"] = len(target_evidence["text"]) + (
         len(community["text"]) if community else 0
     )
-    header = f"Target {target_part['ref']}"
-    if target_structure:
-        header = text_fields(header, model_evidence_fields(target_structure, coarse=False))
-    blocks = [header + "\n" + evidence_text(target_part["text"])]
-    if community is not None:
-        attrs = community["structure"]
-        fields = model_evidence_fields(attrs, coarse=True)
-        fields["similarity_to_target"] = community_similarity
-        blocks.append(text_fields(f"Community {community['ref']}", fields)
-                      + "\n" + evidence_text(community["text"], summary=True))
-    if mode != "target_only":
-        blocks.append(f"Budget: {remaining(s, c)['graph_tool_calls']}")
-        if allowed(data, s, c)[0] == ["submit"]:
-            blocks.append("Submit only")
+    blocks.append(f"Remaining budget: {remaining(s, c)['graph_tool_calls']}")
     s["messages"] = [
         {"role": "system", "content": system_prompt(classes, mode)},
-        {"role": "user", "content": target_part["text"] if mode == "target_only" else "\n\n".join(blocks)},
+        {"role": "user", "content": "\n\n".join(blocks)},
     ]
     if counter is not None:
-        s["context_tokens_available"] = context_input_limit(c) - counter(s["messages"])
+        schemas = schemas or tool_schemas(classes, c, mode=mode)
+        tools, _ = request_tools(data, s, c, schemas)
+        payload = sample_payload(c, s, tools, s["messages"], repeat=repeat)
+        limit = context_input_limit(c)
+        room = limit - counter(s["messages"], tools, payload=payload)
+        if room < 0 and len(tools) > 1:
+            tools = prediction_only(schemas)
+            payload = sample_payload(c, s, tools, s["messages"], repeat=repeat)
+            room = limit - counter(s["messages"], tools, payload=payload)
+            s["force_submit_next"] = True
+        s["context_tokens_available"] = room
     return s
 
 
-def parse_calls(message):
+def parse_calls(message, history=()):
+    if not isinstance(message, dict) or message.get("role", "assistant") != "assistant":
+        raise CallError("PROTOCOL_INVALID", "Invalid assistant message.")
     values = message.get("tool_calls")
     if not isinstance(values, list) or not values:
-        raise CallError("NO_TOOL_CALLS", "Use a function")
+        raise CallError("NO_TOOL_CALLS", "No native tool calls.")
+    ids = {call["id"] for entry in history for call in entry.get("tool_calls", [])}
     calls = []
-    interpretable = False
-    for i, item in enumerate(values):
-        f = item.get("function", {}) if isinstance(item, dict) else {}
-        f = f if isinstance(f, dict) else {}
-        original_id = item.get("id") if isinstance(item, dict) else None
-        name = f.get("name")
-        valid_name = isinstance(name, str) and bool(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name))
-        interpretable |= valid_name or (isinstance(original_id, str) and bool(original_id))
-        supplied = f.get("arguments")
+    for index, item in enumerate(values):
+        field = item.get("function") if isinstance(item, dict) else None
+        if not isinstance(field, dict) or item.get("type", "function") != "function":
+            raise CallError("PROTOCOL_INVALID", "Invalid native tool call.")
+        call_id = item.get("id")
+        name = field.get("name")
+        if not isinstance(call_id, str) or not call_id.strip() or call_id in ids:
+            raise CallError("PROTOCOL_INVALID", "Invalid or duplicate tool call ID.")
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+            raise CallError("PROTOCOL_INVALID", "Invalid tool name.")
+        ids.add(call_id)
+        supplied = field.get("arguments")
         if isinstance(supplied, dict):
-            supplied = dumps(supplied)  # Some relays decode native JSON arguments.
-        calls.append(
-            {
-                "id": original_id,
-                "name": name if valid_name else "invalid_tool",
-                "arguments": supplied,
-                "index": i,
-            }
-        )
-    if not interpretable:
-        raise CallError("INVALID_TOOL_MESSAGE", "Tool calls cannot be paired with native responses")
+            supplied = ordered_json(supplied)
+        call = {"id": call_id, "name": name, "arguments": supplied, "index": index}
+        args = arguments(call)
+        reason = args.get("reason")
+        call.update(reason=reason if isinstance(reason, str) else None, reason_issue=reason_issue(args),
+                    reason_first=next(iter(args), None) == "reason")
+        calls.append(call)
     return calls
 
 
 def arguments(call):
+    def invalid_constant(_):
+        raise ValueError("Invalid JSON constant")
+
     try:
-        value = json.loads(call["arguments"])
-    except (ValueError, TypeError) as e:
-        raise CallError("INVALID_ARGUMENT", "Arguments must be valid JSON") from e
+        value = json.loads(call["arguments"], parse_constant=invalid_constant)
+    except (ValueError, TypeError, RecursionError) as error:
+        raise CallError("INVALID_ARGUMENT", "Arguments must be valid JSON.") from error
     if not isinstance(value, dict):
-        raise CallError("INVALID_ARGUMENT", "Arguments must be an object")
+        raise CallError("INVALID_ARGUMENT", "Arguments must be a JSON object.")
     return value
 
 
-def validate_submit(args, start, classes):
-    if set(args) - {"prediction", "evidence_ids", "reason"}:
-        raise CallError("INVALID_SUBMIT", "Invalid submit fields")
+def validate_prediction(args, classes):
     prediction = args.get("prediction")
-    if prediction not in [x["class_id"] for x in classes]:
-        raise CallError("INVALID_SUBMIT", "Submit requires a valid category ID")
-    refs = args.get("evidence_ids", [])
-    if not isinstance(refs, list):
-        refs = [refs]
-        valid, invalid = [], refs
-    else:
-        seen = start["first_seen_step"]
-        valid, invalid = [], []
-        for node in refs:
-            if isinstance(node, str) and node in seen and node not in valid and len(valid) < 20:
-                valid.append(node)
-            else:
-                invalid.append(node)
-    return {"prediction": prediction, "evidence_ids": valid}, invalid
+    if set(args) - {"prediction", "reason"} or prediction not in [x["class_id"] for x in classes]:
+        raise CallError("INVALID_PREDICTION", "Prediction requires a valid class ID.")
+    return prediction
+
+
+def tool_response(raw, history):
+    try:
+        choice = raw["choices"][0]
+        if choice.get("finish_reason") == "length":
+            raise CallError("OUTPUT_TRUNCATED", "Output token limit reached.")
+        message = choice["message"]
+    except (KeyError, TypeError, IndexError, AttributeError) as error:
+        raise CallError("PROTOCOL_INVALID", "Invalid assistant response.") from error
+    return message, parse_calls(message, history)
 
 
 def target_similarity(data, state, level, node):
@@ -668,34 +668,33 @@ def source_result(source, status, *, message=None, total=None, has_more=False, i
     }
 
 
-def query(data, state, start, call, args, c, step, used, limit=None, excluded=()):
+def query(data, state, start, call, args, c, step, used, limit=None):
     expand = call["name"] == "expand_community"
     field = "community" if expand else "center"
     src = args.get(field) if isinstance(args, dict) else None
     src = src if isinstance(src, str) else None
-    if not isinstance(args, dict) or set(args) != {field, "k"}:
-        raise CallError("invalid_args", f"Expected {field} and k")
-    k = args["k"]
+    if not isinstance(args, dict) or set(args) - {field, "k"} or field not in args:
+        raise CallError("invalid_args", "Invalid query center." if not isinstance(args, dict) or field not in args else "Invalid k.")
+    k = args.get("k")
     if type(k) is not int or not integer(c, "AGENT_MIN_K", 1, 1) <= k <= integer(c, "AGENT_MAX_K", 10, 1):
-        raise CallError("invalid_args", "k is outside the configured range")
+        raise CallError("invalid_args", "Invalid k.")
     if src is None or not re.fullmatch(r"[FC]:(0|[1-9][0-9]*)", src):
-        raise CallError("invalid_center", "Center must be a visible node reference")
+        raise CallError("invalid_center", "Invalid query center.")
     level = "fine" if src.startswith("F:") else "coarse"
     if expand and level != "coarse":
-        raise CallError("invalid_center", "Expansion requires a community reference")
+        raise CallError("invalid_center", "Invalid query center.")
     mode = start["mode"]
     if (
-        mode == "target_only"
-        or (mode == "fine_only" and (expand or level != "fine"))
+        (mode == "fine_only" and (expand or level != "fine"))
         or (mode == "coarse_only" and (expand or level != "coarse"))
     ):
-        raise CallError("mode_forbidden", "Operation is unavailable in this mode")
+        raise CallError("mode_forbidden", "Invalid query center.")
     if src not in start["first_seen_step"]:
-        raise CallError("invalid_center", "Center must be visible at round start")
+        raise CallError("invalid_center", f"Node {src} has not been seen.")
     _, node = parse_ref(src, data)
     key = (call["name"], src)
     if key in used:
-        raise CallError("duplicate", "This operation already used this source in the round")
+        raise CallError("duplicate", f"Duplicate query for {src}.")
     used.add(key)
 
     rows = data["members"][node] if expand else data[level + "_adj"][node]
@@ -704,21 +703,15 @@ def query(data, state, start, call, args, c, step, used, limit=None, excluded=()
     if not candidates and progress_key in progress:
         return source_result(src, "exhausted", total=len(rows)), [], []
     if not remaining(state, c)["graph_tool_calls"]:
-        raise CallError("budget_exhausted", "No logical query budget remains")
+        raise CallError("budget_exhausted", "Search budget exhausted.")
 
     result_level = "fine" if expand else level
     visible = state["seen_fine" if result_level == "fine" else "seen_coarse"]
     seen = set(visible)
     similarity = {n: target_similarity(data, state, result_level, n) for n in candidates}
 
-    def rank(n):
-        weight = rows[n] if level == "coarse" and not expand else 0
-        return n in seen, -similarity[n], -weight, n
-
-    ranked = sorted(candidates, key=rank)
-    selected = [n for n in ranked if ref(result_level, n) not in excluded][
-        :k if limit is None else min(k, limit)
-    ]
+    ranked = sorted(candidates, key=lambda n: (-similarity[n], n))
+    selected = ranked[:k if limit is None else min(k, limit)]
     status = "partial" if len(selected) < min(k, len(candidates)) else "ok"
     source_key = f"{'expand' if expand else 'search'}:{level}:{node}"
     if candidates and not selected:
@@ -750,6 +743,12 @@ def query(data, state, start, call, args, c, step, used, limit=None, excluded=()
     progress[progress_key] = sorted(set(progress.get(progress_key, [])) | set(selected))
     counts = state["counts"]
     counts["graph_tool_calls"] += 1
+    counts["returned_relations"] += len(selected)
+    counts["seen_relations"] += len(known)
+    granularity = "fine" if expand else level
+    previous = state.get("last_search_granularity")
+    counts["granularity_switches"] += previous is not None and previous != granularity
+    state["last_search_granularity"] = granularity
     if expand:
         counts["community_calls"] += 1
         if node not in state["opened_communities"]:
@@ -760,6 +759,7 @@ def query(data, state, start, call, args, c, step, used, limit=None, excluded=()
         if node not in state["queried_centers"][level]:
             state["queried_centers"][level].append(node)
         if level == "coarse":
+            counts["new_coarse_nodes"] += len(new)
             state["coarse_search_attempted"] = True
             state["coarse_evidence_delivered"] |= bool(new)
     if result_level == "fine":
@@ -773,249 +773,91 @@ def query(data, state, start, call, args, c, step, used, limit=None, excluded=()
     ), new, known
 
 
-def normalize_calls(calls, start):
-    history = {x["id"] for m in start["messages"] for x in m.get("tool_calls", [])}
-    safe_id = re.compile(r"[A-Za-z0-9_-]{1,128}")
-    reserved = history | {x["id"] for x in calls if isinstance(x["id"], str)}
-    used = set(history)
-    mapping = []
-    for call in calls:
-        old = call["id"]
-        if not isinstance(old, str) or not safe_id.fullmatch(old) or old in used:
-            new = "call_" + digest([start["target_id"], start["counts"]["model_rounds"], call["index"]])[:22]
-            while new in reserved:
-                new += "x"
-            call["id"] = new
-            reserved.add(new)
-            mapping.append({"index": call["index"], "raw": old, "normalized": new})
-        used.add(call["id"])
-    return mapping
-
-
-def history_arguments(call):
-    try:
-        arguments(call)
-    except CallError:
-        # Keep the original malformed output in requests, and serialize an object for chat replay.
-        return "{}"
-    return call["arguments"]
-
-
 def assistant_message(raw_message, calls):
-    content = raw_message.get("content")
     message = {
         "role": "assistant",
-        "content": content if isinstance(content, str) else None,
+        "content": raw_message.get("content"),
         "tool_calls": [
             {
-                "id": x["id"],
-                "type": "function",
-                "function": {
-                    "name": x["name"] if isinstance(x["name"], str) else "invalid_tool",
-                    "arguments": history_arguments(x),
-                },
+                "id": call["id"], "type": "function",
+                "function": {"name": call["name"], "arguments": call["arguments"]},
             }
-            for x in calls
+            for call in calls
         ],
     }
-    if isinstance(raw_message.get("reasoning_content"), str):
+    if "reasoning_content" in raw_message:
         message["reasoning_content"] = raw_message["reasoning_content"]
     return message
 
 
-def compact_tool_result(result, mode=None):
-    """Project an execution result onto the fields the model can use."""
-    if "by_source" not in result:
-        return result
-
-    output = {}
-    if result.get("status"):
-        output["status"] = result["status"]
-        return output
-    if result.get("error"):
-        output["error"] = result["error"]
-
-    rows = result["by_source"]
-    group_key = {"search_1hop": "neighbors", "expand_community": "members"}.get(result["function"])
-    if group_key:
-        groups = output[group_key] = {}
-        errors = []
-        resolved = {row["source"] for row in rows if row["total_count"] is not None}
-        for index, row in enumerate(rows):
-            source = row["source"]
-            status = row["status"]
-            hide_source = mode == "fine_only" and (
-                group_key == "members"
-                or not isinstance(source, str)
-                or not re.fullmatch(r"F:(0|[1-9][0-9]*)", source)
-            )
-            if (
-                hide_source or not isinstance(source, str) or not re.fullmatch(r"[FC]:(0|[1-9][0-9]*)", source)
-                or source in groups or (source in resolved and row["total_count"] is None)
-            ):
-                error = {"index": index, "status": status}
-                if source is not None and not hide_source:
-                    error["ref"] = source
-                if row.get("message"):
-                    error["message"] = row["message"]
-                errors.append(error)
-                continue
-            items = row["items"]
-            entry = {"nodes": [item["ref"] for item in items]}
-            if "remaining" in row:
-                entry["remaining"] = row["remaining"]
-            weights = {
-                item["ref"]: item["weight"] for item in items
-                if "weight" in item and (source.startswith("C:") or item["weight"] != 1)
-            }
-            if weights:
-                entry["weights"] = weights
-            if status != "ok":
-                entry["status"] = status
-            if row.get("message"):
-                entry["message"] = row["message"]
-            groups[source] = entry
-        if errors:
-            output["errors"] = errors
-
-        similarities = {
-            item["ref"]: item["similarity_to_target"] for row in rows for item in row["items"]
-        }
-        evidence_by_ref = output["evidence"] = {}
-        for evidence in result["new_evidence"]:
-            node_ref, structure = evidence["ref"], evidence["structure"]
-            entry = {
-                "sim": round(similarities[node_ref], 3),
-                "text": evidence["text"],
-                **{k: structure[k] for k in ("degree", "size", "density", "ext_deg_frac") if k in structure},
-            }
-            if structure.get("same_community_as_target") is not None:
-                entry["same_community"] = structure["same_community_as_target"]
-            if structure.get("summary_incomplete"):
-                entry["summary_incomplete"] = True
-            if structure.get("summary_source") not in (None, "llm"):
-                entry["summary_source"] = structure["summary_source"]
-            evidence_by_ref[node_ref] = entry
-
-    if "budget" in result:
-        output["budget"] = result["budget"]
-    if (result.get("state_delta") or {}).get("allowed_tools") == ["submit"]:
-        output["submit_only"] = True
-    return output
+def node_text(header, text, *, degree=None, members=None, similarity=None, initial=True):
+    fields = []
+    if similarity is not None and not initial:
+        fields.append(f"Similarity: {similarity:.3f}")
+    if degree is not None:
+        fields.append(f"Degree: {degree}")
+    if members is not None:
+        fields.append(f"Members: {members}")
+    if similarity is not None and initial:
+        fields.append(f"Similarity: {similarity:.3f}")
+    body = ["  " + line for line in text.split("\n")]
+    return "\n".join([header, *fields, "Text:", *body])
 
 
-def model_evidence_fields(structure, *, coarse):
-    fields = {"node_degree": structure.get("degree")}
-    if coarse:
-        fields.update(
-            community_member_count=structure.get("size"),
-            internal_edge_density=structure.get("density"),
-            external_degree_fraction=structure.get("ext_deg_frac"),
-            summary_incomplete=structure.get("summary_incomplete") or None,
-        )
-    else:
-        fields["same_community_as_target"] = structure.get("same_community_as_target")
-    return fields
-
-
-def field_value(value):
-    if isinstance(value, bool):
-        return str(value).lower()
-    if isinstance(value, float):
-        return f"{value:.3f}"
-    return str(value)
-
-
-def text_fields(header, fields):
-    return " | ".join([header] + [
-        f"{key}={field_value(value)}"
-        for key, value in fields.items() if value is not None
-    ])
-
-
-def evidence_text(text, *, summary=False):
-    if summary and not text.startswith("Summary:"):
-        text = "Summary: " + text
-    # Escape only lines that could be mistaken for a section or a source header.
-    return re.sub(
-        r"(?m)^(?=\\|(?:Neighbors|Members|Evidence|Budget|Errors?|Status|Accepted)\s*:|Submit only\b|"
-        r"(?:Target |Community )?[FC]:[0-9]+\b)",
-        r"\\",
-        text,
-    )
-
-
-def render_tool_result(result, mode=None):
-    if mode == "target_only" and "by_source" in result and not result.get("status"):
-        return "Status: mode_forbidden"
-    compact = compact_tool_result(result, mode)
+def render_tool_result(result):
+    if result.get("accepted"):
+        return "Prediction accepted."
+    if result.get("status") == "skipped_after_predict":
+        return "Skipped because a prediction was accepted."
+    expand = result["function"] == "expand_community"
+    plural = "members" if expand else "neighbors"
+    fresh = {entry["ref"]: entry for entry in result["new_evidence"]}
     blocks = []
-    for key, title in (("neighbors", "Neighbors"), ("members", "Members")):
-        if key not in compact:
+    if result["error"]:
+        blocks.append(result["error"]["message"])
+    for row in result["by_source"]:
+        source = row["source"]
+        if row["total_count"] is None:
+            blocks.append(row["message"])
             continue
-        lines = [f"{title}:"]
-        for source, entry in compact[key].items():
-            weights = entry.get("weights", {})
-            nodes = ", ".join(
-                f"{node}(coarse_edge_weight={field_value(weights[node])})"
-                if node in weights and mode != "fine_only" else node
-                for node in entry["nodes"] if mode != "fine_only" or node.startswith("F:")
-            )
-            parts = [text_fields(f"{source} -> {nodes or 'none'}", {"remaining": entry.get("remaining")})]
-            if "status" in entry:
-                status = "partial: context limited" if entry["status"] == "partial" else entry["status"]
-                parts.append(status + (f": {entry['message']}" if entry.get("message") else ""))
-            lines.append(" | ".join(parts))
-        if len(lines) > 1 or mode != "fine_only":
-            blocks.append("\n".join(lines))
-    if compact.get("errors"):
-        lines = ["Errors:"]
-        for error in compact["errors"]:
-            source = " ".join(error.get("ref", "").split())
-            message = f": {error['message']}" if error.get("message") else ""
-            lines.append(f"query {error['index']} {source}".rstrip() + f" | {error['status']}{message}")
-        blocks.append("\n".join(lines))
-    if (err := compact.get("error")) is not None:
-        blocks.append(f"Error: {err['code']}: {err['message']}")
-    if compact.get("evidence"):
-        evidence_blocks = []
-        for node, item in compact["evidence"].items():
-            coarse = node.startswith("C:")
-            if mode == "fine_only" and coarse:
-                continue
-            fields = {"similarity_to_target": item["sim"], **model_evidence_fields(item, coarse=coarse)}
-            if coarse:
-                fields["summary_source"] = item.get("summary_source")
-            elif mode != "fine_only":
-                fields["same_community_as_target"] = item.get("same_community")
-            evidence_blocks.append(text_fields(node, fields) + "\n" + evidence_text(
-                item["text"], summary=coarse,
-            ))
-        if evidence_blocks:
-            blocks.append("Evidence:\n" + "\n\n".join(evidence_blocks))
-    if "budget" in compact:
-        blocks.append(f"Budget: {compact['budget']}")
-    if compact.get("submit_only"):
-        blocks.append("Submit only")
-    if compact.get("status"):
-        blocks.append(f"Status: {compact['status']}")
-    if compact.get("accepted"):
-        blocks.append("Accepted")
-    return "\n\n".join(blocks) if blocks else "OK"
+        sections = [f"{plural.capitalize()} of {source}"]
+        for item in row["items"]:
+            node_ref = item["ref"]
+            entry = fresh.pop(node_ref, None)
+            if entry is None:
+                sections.append(f"{node_ref} (seen)")
+            else:
+                sections.append(node_text(
+                    node_ref, entry["text"], degree=entry["structure"]["degree"],
+                    members=entry["structure"].get("size"),
+                    similarity=item["similarity_to_target"], initial=False,
+                ))
+        status = row["status"]
+        if status in ("exhausted", "empty"):
+            sections.append(f"No remaining {plural}.")
+        if status == "partial":
+            sections.append("Partial results due to context capacity.")
+        elif status == "context_limited":
+            sections.append("Insufficient context capacity.")
+        if status not in ("exhausted", "empty"):
+            sections.append(f"Remaining {plural}: {row['remaining']}")
+        blocks.extend(sections)
+    blocks.append(f"Remaining budget: {result['budget']}")
+    return "\n\n".join(blocks)
 
 
-def tool_messages(calls, results, mode=None):
+def tool_messages(calls, results):
     return [
-        {"role": "tool", "tool_call_id": call["id"], "content": render_tool_result(result, mode)}
-        for call, result in zip(calls, results)
+        {"role": "tool", "tool_call_id": call["id"], "content": render_tool_result(result)}
+        for call, result in zip(calls, results, strict=True)
     ]
 
 
-def graph_queries(call):
-    args = arguments(call)
-    if set(args) != {"queries"} or not isinstance(args["queries"], list) or not args["queries"]:
-        raise CallError("invalid_args", "queries must be a nonempty array")
-    return args["queries"]
+def graph_queries(args):
+    queries = args.get("queries")
+    if set(args) - {"reason", "queries"} or not isinstance(queries, list) or not queries:
+        raise CallError("invalid_args", "Invalid queries.")
+    return queries
 
 
 def context_input_limit(c):
@@ -1026,23 +868,22 @@ def context_input_limit(c):
     )
 
 
-def pack_tool_batch(data, start, assistant, calls, c, counter, messages=None):
+def pack_tool_batch(data, start, assistant, calls, c, counter, schemas, *, repeat=0):
     """Fit paired tool replies by replaying only the requested sources on fresh state."""
-    messages = start["messages"] if messages is None else messages
+    messages = start["messages"]
     step = start["counts"]["model_rounds"]
     per_round = integer(c, "AGENT_MAX_SEARCH_CALLS_PER_ROUND", 4, 1)
     limit = context_input_limit(c)
     msg = assistant_message(assistant, calls)
-    terminal = {"role": "user", "content": FORCE_SUBMIT}
     parsed = []
     for call in calls:
         try:
-            if call["name"] not in ("search_1hop", "expand_community"):
+            if call["name"] not in ("search_neighbors", "expand_community"):
                 raise CallError("unknown_tool", "Unknown graph tool")
-            parsed.append((graph_queries(call), None))
+            parsed.append((graph_queries(arguments(call)), None))
         except CallError as error:
             parsed.append(([], {"code": error.code, "message": str(error)}))
-    caps, omitted = {}, {}
+    caps = {}
     while True:
         state = copy.deepcopy(start)
         results = []
@@ -1052,14 +893,15 @@ def pack_tool_batch(data, start, assistant, calls, c, counter, messages=None):
         for call_index, (call, (queries, error)) in enumerate(zip(calls, parsed)):
             result = result_shell(call)
             result["error"] = error
+            state["counts"]["invalid_queries"] += error is not None
             for item_index, args in enumerate(queries):
                 position += 1
                 key = (call_index, item_index)
                 try:
                     if position > per_round:
-                        raise CallError("round_limit", "Round subquery limit reached")
+                        raise CallError("round_limit", "Round query limit reached.")
                     row, new, known = query(
-                        data, state, start, call, args, c, step, used, caps.get(key), omitted.get(key, ()),
+                        data, state, start, call, args, c, step, used, caps.get(key),
                     )
                 except CallError as invalid:
                     raw_ref = args.get("center", args.get("community")) if isinstance(args, dict) else None
@@ -1071,17 +913,18 @@ def pack_tool_batch(data, start, assistant, calls, c, counter, messages=None):
                 result["new_evidence"].extend(new)
                 result["already_read"].extend(known)
                 if row["items"]:
-                    delivered.append((key, row, new))
+                    delivered.append((key, row["returned_count"]))
                 if row["executed"]:
                     result["spent"]["graph_tool_calls"] += 1
-                    result["spent"]["center_queries"] += call["name"] == "search_1hop"
+                    result["spent"]["center_queries"] += call["name"] == "search_neighbors"
                     result["spent"]["evidence_chars"] += sum(len(e["text"]) for e in new)
                 counts = state["counts"]
                 if row["status"] in ("invalid_center", "invalid_args", "mode_forbidden", "duplicate"):
                     counts["invalid_queries"] += 1
+                    counts["duplicate_queries"] += row["status"] == "duplicate"
                 elif row["status"] in ("budget_exhausted", "round_limit", "context_limited"):
                     counts["skipped_queries"] += 1
-                elif row["status"] == "exhausted" or (row["executed"] and not new):
+                elif row["status"] in ("exhausted", "empty"):
                     counts["empty_queries"] += 1
             result["ok"] = any(r["executed"] or r["status"] == "exhausted" for r in result["by_source"])
             results.append(result)
@@ -1097,37 +940,37 @@ def pack_tool_batch(data, start, assistant, calls, c, counter, messages=None):
 
         new_refs = sorted(state["first_seen_step"].keys() - start["first_seen_step"].keys())
         results[-1]["state_delta"] = state_view(data, state, c, new_refs)
-        history = messages + [msg] + tool_messages(calls, results, start["mode"])
-        room = limit - counter(history + [terminal])
+        history = messages + [msg] + tool_messages(calls, results)
+        next_tools, _ = request_tools(data, state, c, schemas)
+        next_payload = sample_payload(c, state, next_tools, history, repeat=repeat)
+        room = limit - counter(history, next_tools, payload=next_payload)
         if room >= 0:
             state["context_tokens_available"] = room
             results[-1]["state_delta"]["remaining"]["context_tokens_available"] = room
             state["messages"] = history
             return state, results
         if not delivered:
-            return None, results
-        key, last, new = delivered[-1]
-        count = last["returned_count"]
-        # An individually oversized first hit should not starve a later short hit.
-        if count == 1 and new:
-            minimal = [result_shell(call) for call in calls]
-            minimal[key[0]]["new_evidence"] = new
-            minimal[key[0]]["by_source"] = [last]
-            minimal[key[0]]["budget"] = budget
-            if counter(messages + [msg] + tool_messages(calls, minimal, start["mode"]) + [terminal]) > limit:
-                omitted.setdefault(key, set()).add(new[0]["ref"])
-                continue
+            only = prediction_only(schemas)
+            next_payload = sample_payload(c, state, only, history, repeat=repeat)
+            room = limit - counter(history, only, payload=next_payload)
+            if room < 0:
+                return None, results
+            state["force_submit_next"] = True
+            state["context_tokens_available"] = room
+            results[-1]["state_delta"] = state_view(data, state, c, new_refs)
+            state["messages"] = history
+            return state, results
+        key, count = delivered[-1]
         caps[key] = count - 1
 
 
 class TokenCounter:
-    def __init__(self, c, tools):
-        self.tools = tools
+    def __init__(self, c):
         self.enable_thinking = c.get("AGENT_ENABLE_THINKING") == "true"
         self.lock = Lock()
         self.exact = bool(c.get("AGENT_TOKENIZER_PATH")) or not c.get("_remote")
         if not self.exact:
-            self.identity = digest({"method": "utf8-envelope-estimate-v1", "tools": tools})
+            self.identity = digest({"method": "utf8-envelope-estimate-v2"})
             return
         from transformers import AutoTokenizer
 
@@ -1151,20 +994,20 @@ class TokenCounter:
         self.identity = digest(
             {
                 "template": self.tokenizer.chat_template,
-                "tools": tools,
                 "revision": c["AGENT_MODEL_REVISION"],
                 "tokenizer_files": hashes,
             }
         )
 
-    def __call__(self, messages):
+    def __call__(self, messages, tools, *, payload=None):
         if not self.exact:
-            return len(dumps({"messages": messages, "tools": self.tools}).encode("utf-8"))
+            envelope = payload if payload is not None else {"messages": messages, "tools": tools}
+            return len(ordered_json(envelope).encode("utf-8"))
         with self.lock:
             return len(
                 self.tokenizer.apply_chat_template(
                     messages,
-                    tools=self.tools,
+                    tools=tools,
                     tokenize=True,
                     add_generation_prompt=True,
                     enable_thinking=self.enable_thinking,
@@ -1172,7 +1015,7 @@ class TokenCounter:
             )
 
 
-def agent_payload(c, messages, tools, *, generation=0, seed=None, probe=False):
+def agent_payload(c, messages, tools, *, generation=0, seed=None, probe=False, namespace=None):
     remote = c.get("AGENT_MODEL_MODE", "local") == "api"
     payload = {
         "model": c["AGENT_LLM_MODEL"],
@@ -1191,275 +1034,259 @@ def agent_payload(c, messages, tools, *, generation=0, seed=None, probe=False):
         payload["parallel_tool_calls"] = True
         if seed is not None:
             payload["seed"] = seed
+    if namespace is not None:
+        payload["user_id"] = namespace
     if probe:
         payload["max_tokens"] = min(payload["max_tokens"], 512)
     return payload
 
 
-def verify_tool_capability(store, c, classes, tools, counter):
-    """Check that a single native call carries multiple queries on either backbone."""
+def verify_tool_capability(store, c, classes, schemas, counter):
     from experiment_io import verify_deployment
 
     identity = verify_deployment(store, c, "AGENT")
-    capability_hash = digest([identity, counter.identity, "batched-tool-probe-v4", AGENT_TOOL_CHOICE, AGENT_THINKING])
+    namespaces = c["_cache_namespaces"]
+    capability_hash = digest([
+        identity, counter.identity, store.meta("prompt_schema"), AGENT_TOOL_CHOICE, AGENT_THINKING,
+        c["_probe_namespace"],
+    ])
     if store.meta("capability_verified") == capability_hash:
         return
-    owner = "capability:agent:" + capability_hash[:16]
     class_id = classes[0]["class_id"]
     k = integer(c, "AGENT_MIN_K", 1, 1)
     size = min(2, integer(c, "AGENT_MAX_SEARCH_CALLS_PER_ROUND", 4, 1))
-    searches = [{"center": x, "k": k} for x in ("C:0", "F:1")[:size]]
-    expansions = [{"community": x, "k": k} for x in ("C:0", "C:1")[:size]]
-    stages = [
-        ("search_1hop", searches, f"只调用一次 search_1hop，参数为 {dumps({'queries': searches})}。"),
-        (
-            "expand_community", expansions,
-            f"只调用一次 expand_community，参数为 {dumps({'queries': expansions})}。",
-        ),
-        (
-            "submit", None,
-            f"请结束验证。若允许纯文本回复，只回复“验证完成”。若本轮必须调用工具，只调用 submit，prediction={class_id}。",
-        ),
-    ]
-    messages = [{"role": "system", "content": "验证原生工具协议。按当前用户指令完成每一步。"}]
-    call_ids = set()
-    for step, (name, expected, instruction) in enumerate(stages, 1):
-        messages = messages + [{"role": "user", "content": instruction}]
-        payload = agent_payload(c, messages, tools, probe=True)
-        try:
-            raw, aid = request_model(store, c, "AGENT", owner, step, 0, payload)
-        except ConfigFailure as error:
-            raise ConfigFailure(f"Capability check with tool_choice=required failed at round {step}: {error}") from error
-        try:
-            message = raw["choices"][0]["message"]
-            calls = parse_calls(message)
-            if len(calls) != 1 or calls[0]["name"] != name:
-                raise ValueError("Expected one native tool call")
-            call = calls[0]
-            if not isinstance(call["id"], str) or not call["id"] or call["id"] in call_ids:
-                raise ValueError("Invalid native tool ID")
-            call_ids.add(call["id"])
-            if expected is not None:
-                queries = graph_queries(call)
-                if queries != expected or any(type(item["k"]) is not int for item in queries):
-                    raise ValueError("Unexpected batched arguments")
+    reasons = {"normal": 0, "missing": 0, "type": 0, "empty": 0, "long": 0}
+    for mode in namespaces:
+        tools = schemas[mode]
+        owner = f"capability:agent:{capability_hash[:16]}:{mode}"
+        centers = {
+            "fine_only": ("F:0", "F:1"), "coarse_only": ("C:0", "C:1"), "multi": ("C:0", "F:1"),
+        }[mode]
+        stages = [("search_neighbors", [{"center": node, "k": k} for node in centers[:size]])]
+        if mode == "multi":
+            stages.append(("expand_community", [{"community": f"C:{n}", "k": k} for n in range(size)]))
+        stages.append(("predict", None))
+        messages = [{"role": "system", "content": "Validate native tool calls. Follow each user instruction."}]
+        for step, (name, expected) in enumerate(stages, 1):
+            args = {"reason": "Validate the tool interface."}
+            if expected is None:
+                args["prediction"] = class_id
+                disclosed = prediction_only(tools)
             else:
-                validate_submit(arguments(call), {"first_seen_step": {}}, classes)
-            actual = (raw.get("usage") or {}).get("prompt_tokens")
-            margin = integer(c, "AGENT_CONTEXT_SAFETY_TOKENS", 256)
-            if actual is None and not c.get("_remote"):
-                raise ValueError("Local server did not report prompt token usage")
-            if actual is not None:
-                difference = actual - counter(messages)
-                if (abs(difference) if counter.exact else difference) > margin:
-                    raise ValueError("Tokenizer or prompt token count mismatch")
-            messages = messages + [assistant_message(message, calls)] + tool_messages(calls, [{"ok": True}])
-        except (ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
-            store.failure(owner=owner, step_id=step, attempt_id=aid, code="TOOL_PROBE_FAILED", exposed=False)
-            with store.tx() as db:
-                db.execute("UPDATE requests SET rejected=1 WHERE id=?", (aid,))
-            raise ConfigFailure(f"Capability check with tool_choice=required failed at round {step}: {error}") from error
+                args["queries"] = expected
+                disclosed = tools
+            instruction = f"Call {name} once with these arguments: {ordered_json(args)}"
+            messages = messages + [{"role": "user", "content": instruction}]
+            payload = agent_payload(c, messages, disclosed, probe=True,
+                                    namespace=f"{c['_probe_namespace']}_{mode}")
+            try:
+                if counter(messages, disclosed, payload=payload) > context_input_limit(c):
+                    raise ConfigFailure("Capability request exceeds context capacity.")
+                raw, aid = request_model(store, c, "AGENT", owner, step, 0, payload)
+            except ConfigFailure as error:
+                raise ConfigFailure(f"{mode} tool_choice=required capability check failed: {error}") from error
+            try:
+                message, calls = tool_response(raw, messages)
+                if len(calls) != 1 or calls[0]["name"] != name:
+                    raise ValueError("Expected one native tool call of the requested kind.")
+                call = calls[0]
+                args = arguments(call)
+                if expected is None:
+                    validate_prediction(args, classes)
+                elif graph_queries(args) != expected or any(type(item["k"]) is not int for item in args["queries"]):
+                    raise ValueError("Unexpected batch arguments.")
+                reasons[call["reason_issue"] or "normal"] += 1
+                actual = (raw.get("usage") or {}).get("prompt_tokens")
+                margin = integer(c, "AGENT_CONTEXT_SAFETY_TOKENS", 256)
+                if actual is None and counter.exact:
+                    raise ValueError("The tokenizer check requires reported input usage.")
+                if actual is not None:
+                    estimate = counter(messages, disclosed, payload=payload)
+                    if (abs(actual - estimate) if counter.exact else actual - estimate) > margin:
+                        raise ValueError("Tokenizer or prompt token count mismatch.")
+                feedback = "Prediction accepted." if name == "predict" else "Tool call verified."
+                messages = messages + [assistant_message(message, calls), {
+                    "role": "tool", "tool_call_id": call["id"], "content": feedback,
+                }]
+            except (ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
+                failure = {"owner": owner, "step_id": step, "attempt_id": aid,
+                           "code": "TOOL_PROBE_FAILED", "exposed": False}
+                with store.tx() as db:
+                    db.execute("UPDATE requests SET rejected=1 WHERE id=?", (aid,))
+                store.failure(**failure)
+                raise ConfigFailure(f"{mode} tool_choice=required capability check failed at round {step}: {error}") from error
     store.set_meta("remote_tool_capabilities", {
-        "tool_choice": AGENT_TOOL_CHOICE,
-        "batched_queries_verified": size > 1,
-        "queries_per_call_verified": size,
-        "token_count": "local_tokenizer" if counter.exact else "utf8_envelope_estimate",
+        "modes": list(namespaces), "tool_choice": AGENT_TOOL_CHOICE, "predict_only_verified": True,
+        "batched_queries_verified": size > 1, "queries_per_call_verified": size,
+        "reasons": reasons, "token_count": "local_tokenizer" if counter.exact else "utf8_envelope_estimate",
     })
     store.set_meta("capability_verified", capability_hash)
 
 
-def skipped_results(calls, state, status, selected=None):
-    results = []
-    for call in calls:
-        if call is selected:
-            results.append({"accepted": True})
-            continue
-        result = result_shell(call)
-        result["status"] = status
-        if call["name"] in ("search_1hop", "expand_community"):
-            try:
-                queries = graph_queries(call)
-            except CallError:
-                queries = []
-            field = "center" if call["name"] == "search_1hop" else "community"
-            for args in queries:
-                source = args.get(field) if isinstance(args, dict) else None
-                result["by_source"].append(source_result(source, status))
-            state["counts"]["skipped_queries"] += len(queries)
-        results.append(result)
-    return results
+def prediction_only(schemas):
+    return [tool for tool in schemas if tool["function"]["name"] == "predict"]
 
 
-def handle_round(store, key, task, data, c, classes, tools, counter):
+def request_seed(c, repeat, target, step, generation):
+    return int(digest([integer(c, "AGENT_SEED", 234), repeat, target, step, generation])[:8], 16) % 2147483647
+
+
+def sample_payload(c, state, schemas, messages, *, generation=0, repeat=0, decision=False):
+    step = state["counts"]["model_rounds"] if decision else state["counts"]["model_rounds"] + 1
+    return agent_payload(
+        c, messages, schemas, generation=generation,
+        seed=request_seed(c, repeat, state["target_id"], step, generation),
+        namespace=c.get("_cache_namespaces", {}).get(state["mode"]),
+    )
+
+
+def handle_round(store, key, task, data, c, classes, schemas, counter):
     started = time.monotonic()
     if task.get("active") is None:
-        state = task["state"]
-        state["counts"]["model_rounds"] += 1
-        task["active"] = {
-            "start": copy.deepcopy(state), "generation": 0, "step": state["counts"]["model_rounds"],
-        }
+        start = copy.deepcopy(task["state"])
+        start["counts"]["model_rounds"] += 1
+        task["active"] = {"start": start, "generation": 0, "step": start["counts"]["model_rounds"]}
         store.save_task(key, task)
     active = task["active"]
     start = active["start"]
     step, generation = active["step"], active["generation"]
-    permitted, _ = allowed(data, start, c, decision=True)
-    forced = permitted == ["submit"]
+    tools, _ = request_tools(data, start, c, schemas, decision=True)
     messages = list(start["messages"])
-    if forced:
-        messages.append({"role": "user", "content": FORCE_SUBMIT})
     if generation:
-        messages += active["repair_suffix"]
-    if counter(messages) > context_input_limit(c):
-        task.update(status="context_failure", failure_code="INPUT_TOO_LARGE", state=start, active=None)
-        task["elapsed_seconds"] = task.get("elapsed_seconds", 0) + time.monotonic() - started
-        store.commit_step(key, task, {
-            "step_id": step, "generation_index": generation, "event_status": "context_failure",
-            "code": "INPUT_TOO_LARGE", "calls": [], "results": [],
-            "remaining_before": remaining(start, c), "remaining_after": remaining(start, c),
-        })
-        return
+        messages.append({"role": "user", "content": RETRY_PROMPT})
 
-    seed = int(digest([integer(c, "AGENT_SEED", 234), task["repeat_id"], task["target_id"],
-                       step, generation])[:8], 16) % 2147483647
-    payload = agent_payload(c, messages, tools, generation=generation, seed=seed)
-    runtime = {**c, "_sample_recovery": max(0, task.get("sample_runs", 1) - 1)}
-    raw, aid = request_model(store, runtime, "AGENT", key, step, generation, payload)
-    message, calls, mapping = None, [], []
-    try:
-        try:
-            message = raw["choices"][0]["message"]
-            calls = parse_calls(message)
-        except (KeyError, TypeError, IndexError, AttributeError) as error:
-            raise CallError("PROTOCOL_INVALID", "Model message could not be read") from error
-        mapping = normalize_calls(calls, {**start, "messages": messages})
-        submits = [call for call in calls if call["name"] == "submit"]
-        selected = None
-        ignored_submit_fields = []
-        for call in submits:
-            try:
-                submitted_args = arguments(call)
-                args, invalid_refs = validate_submit(submitted_args, start, classes)
-            except CallError:
-                continue
-            ignored_submit_fields = ["reason"] if "reason" in submitted_args else []
-            selected = call
-            break
-        if selected:
-            state = copy.deepcopy(start)
-            results = skipped_results(calls, state, "skipped_after_submit", selected)
-            state["messages"] = messages + [assistant_message(message, calls)] + tool_messages(
-                calls, results, start["mode"]
-            )
-            rem = remaining(start, c)
-            if not forced:
-                trigger = "model"
-            elif start["mode"] == "target_only":
-                trigger = "target_only"
-            elif start.get("force_submit_next"):
-                trigger = "context_replan"
-            elif not rem["model_rounds"]:
-                trigger = "round_limit"
-            elif not rem["graph_tool_calls"]:
-                trigger = "graph_budget"
-            else:
-                trigger = "no_available_query"
-            task.update(status="submitted", **args, reason=None, submit_trigger=trigger,
-                        submit_after_failed_tool_round=start.get("last_event_status") == "tool_failed")
-            event_status = "submitted"
-        else:
-            if submits:
-                raise CallError("INVALID_SUBMIT", "Submit requires a valid category ID")
-            if forced:
-                raise CallError("FINAL_ROUND_REQUIRES_SUBMIT", "Expected a submit call")
-            state, results = pack_tool_batch(data, start, message, calls, c, counter, messages)
-            invalid_refs = []
-            if state is None:
-                state = copy.deepcopy(start)
-                state["force_submit_next"] = True
-                state["messages"] = messages
-                for result in results:
-                    for row in result["by_source"]:
-                        if row["executed"]:
-                            row.update(status="context_limited", executed=False, items=[], returned_count=0)
-                        if row["status"] in ("invalid_center", "invalid_args", "mode_forbidden", "duplicate"):
-                            state["counts"]["invalid_queries"] += 1
-                        elif row["status"] != "exhausted":
-                            state["counts"]["skipped_queries"] += 1
-                    result.update(
-                        new_evidence=[], already_read=[], state_delta=None, ok=False,
-                        spent=result_shell({"name": result["function"]})["spent"],
-                        budget=remaining(state, c)["graph_tool_calls"],
-                    )
-                event_status = "context_replan"
-            else:
-                rows = [row for result in results for row in result["by_source"]]
-                ok = sum(row["status"] in ("ok", "empty", "exhausted") for row in rows)
-                failed = len(rows) - ok + sum(result["error"] is not None for result in results)
-                partial = any(row["status"] == "partial" for row in rows)
-                event_status = (
-                    "tool_partial" if partial or (ok and failed) else "tool_failed" if failed else "tool_ok"
-                )
-                state["counts"][event_status + "_rounds"] += 1
-                state["counts"]["rounds_with_new_evidence"] += any(r["new_evidence"] for r in results)
+    def payload_for(tools):
+        return sample_payload(c, start, tools, messages, generation=generation,
+                              repeat=task["repeat_id"], decision=True)
 
-        has_feedback = any(
-            r.get("error") or any(
-                row["status"] not in ("ok", "empty", "exhausted") for row in r.get("by_source", [])
-            ) for r in results
-        )
-        if mapping or invalid_refs or has_feedback or event_status == "context_replan":
-            store.failure(
-                owner=key, step_id=step, generation_index=generation, attempt_id=aid,
-                code="TOOL_FEEDBACK", id_mapping=mapping, invalid_evidence_ids=invalid_refs,
-                feedback=[
-                    {"call_index": call["index"], "error": r.get("error"), "by_source": r.get("by_source", [])}
-                    for call, r in zip(calls, results)
-                ], exposed=event_status not in ("context_replan", "submitted"),
-            )
-        state["status"] = task["status"]
-        state["last_event_status"] = event_status
-        task.update(state=state, active=None)
-        task["elapsed_seconds"] = task.get("elapsed_seconds", 0) + time.monotonic() - started
-        store.commit_step(key, task, {
-            "step_id": step, "generation_index": generation, "accepted_attempt_id": aid,
-            "event_status": event_status, "calls": calls, "results": results,
-            "id_mapping": mapping, "invalid_evidence_ids": invalid_refs,
-            "ignored_submit_fields": ignored_submit_fields,
-            "new_evidence_count": sum(len(r.get("new_evidence", [])) for r in results),
-            "remaining_before": remaining(start, c), "remaining_after": remaining(state, c),
-            "submit_trigger": task.get("submit_trigger"),
-        })
-    except CallError as error:
-        suffix, skipped = [], []
-        if calls:
-            skipped = skipped_results(calls, start, "skipped_during_protocol_repair")
-            suffix = [assistant_message(message, calls)] + tool_messages(calls, skipped, start["mode"])
-        elif isinstance(message, dict) and isinstance(message.get("content"), str) and message["content"].strip():
-            assistant = {"role": "assistant", "content": message["content"]}
-            if isinstance(message.get("reasoning_content"), str):
-                assistant["reasoning_content"] = message["reasoning_content"]
-            suffix.append(assistant)
-        suffix.append({"role": "user", "content": f"请按工具协议重新输出。{error}"})
-        store.failure(
-            owner=key, step_id=step, generation_index=generation, attempt_id=aid, code=error.code,
-            message=str(error), response=raw, repair_suffix=suffix if not generation else None,
-            skipped_calls=skipped, id_mapping=mapping, exposed=bool(suffix[:-1]) and not generation,
-        )
-        task["elapsed_seconds"] = task.get("elapsed_seconds", 0) + time.monotonic() - started
-        if not generation:
-            active.update(generation=1, repair_suffix=suffix)
-            with store.tx() as db:
-                db.execute("UPDATE requests SET rejected=1 WHERE id=?", (aid,))
-                db.execute("UPDATE tasks SET data=? WHERE key=?", (dumps(task), key))
-        else:
-            start["messages"] = messages + suffix[:-1]
-            task.update(status="protocol_failure", failure_code=error.code, prediction=None,
-                        state=start, active=None)
+    payload = payload_for(tools)
+    limit = context_input_limit(c)
+    if counter(messages, tools, payload=payload) > limit:
+        tools = prediction_only(schemas)
+        payload = payload_for(tools)
+        if counter(messages, tools, payload=payload) > limit:
+            task.update(status="context_failure", failure_code="INPUT_TOO_LARGE", state=start, active=None)
+            task["elapsed_seconds"] = task.get("elapsed_seconds", 0) + time.monotonic() - started
             store.commit_step(key, task, {
-                "step_id": step, "generation_index": generation, "event_status": "invalid_call",
-                "code": error.code, "attempt_id": aid, "calls": calls, "results": skipped,
+                "step_id": step, "generation_index": generation, "event_status": "context_failure",
+                "code": "INPUT_TOO_LARGE", "calls": [], "results": [],
                 "remaining_before": remaining(start, c), "remaining_after": remaining(start, c),
             })
+            return
+        capacity_predict = True
+    else:
+        capacity_predict = False
+    names = [tool["function"]["name"] for tool in tools]
+    runtime = {**c, "_sample_recovery": max(0, task.get("sample_runs", 1) - 1)}
+    raw, aid = request_model(store, runtime, "AGENT", key, step, generation, payload)
+    calls = []
+    try:
+        message, calls = tool_response(raw, start["messages"])
+        if any(call["name"] not in names for call in calls):
+            raise CallError("UNDISCLOSED_TOOL", "Called a tool not disclosed this round.")
+        predictions = [call for call in calls if call["name"] == "predict"]
+        predicted = [validate_prediction(arguments(call), classes) for call in predictions]
+        if len(set(predicted)) > 1:
+            raise CallError("CONFLICTING_PREDICTIONS", "Conflicting predictions.")
+    except CallError as error:
+        task["elapsed_seconds"] = task.get("elapsed_seconds", 0) + time.monotonic() - started
+        failure = {
+            "owner": key, "step_id": step, "generation_index": generation,
+            "attempt_id": aid, "code": error.code, "message": str(error), "exposed": False,
+        }
+        event = None
+        if generation:
+            task.update(status="protocol_failure", failure_code=error.code, prediction=None,
+                        state=start, active=None)
+            event = {
+                "step_id": step, "generation_index": generation, "event_status": "invalid_call",
+                "code": error.code, "attempt_id": aid, "calls": calls, "results": [],
+                "remaining_before": remaining(start, c), "remaining_after": remaining(start, c),
+            }
+        else:
+            active["generation"] = 1
+        store.commit_step(key, task, event, rejection=(aid, failure))
+        return
+
+    if predictions:
+        state = copy.deepcopy(start)
+        selected = predictions[0]
+        results = [
+            {"accepted": True} if call is selected else {"status": "skipped_after_predict"}
+            for call in calls
+        ]
+        state["messages"] = start["messages"] + [assistant_message(message, calls)] + tool_messages(calls, results)
+        rem = remaining(start, c)
+        if capacity_predict or start.get("force_submit_next"):
+            trigger = "context_replan"
+        elif names != ["predict"]:
+            trigger = "model"
+        elif not rem["model_rounds"]:
+            trigger = "round_limit"
+        elif not rem["graph_tool_calls"]:
+            trigger = "graph_budget"
+        else:
+            trigger = "no_available_query"
+        task.update(status="submitted", prediction=predicted[0], reason=selected["reason"],
+                    submit_trigger=trigger,
+                    submit_after_failed_tool_round=start.get("last_event_status") == "tool_failed")
+        event_status = "submitted"
+    else:
+        state, results = pack_tool_batch(data, start, message, calls, c, counter, schemas,
+                                         repeat=task["repeat_id"])
+        if state is None:
+            state = copy.deepcopy(start)
+            state["force_submit_next"] = True
+            for call, result in zip(calls, results, strict=True):
+                clean = result_shell(call)
+                clean.update(status="context_limited", budget=remaining(start, c)["graph_tool_calls"])
+                result.clear()
+                result.update(clean)
+            event_status = "context_replan"
+        else:
+            rows = [row for result in results for row in result["by_source"]]
+            ok = sum(row["status"] in ("ok", "empty", "exhausted") for row in rows)
+            failed = len(rows) - ok + sum(result["error"] is not None for result in results)
+            partial = any(row["status"] == "partial" for row in rows)
+            event_status = (
+                "tool_partial" if partial or (ok and failed) else "tool_failed" if failed else "tool_ok"
+            )
+            state["counts"][event_status + "_rounds"] += 1
+            state["counts"]["rounds_with_new_evidence"] += any(r["new_evidence"] for r in results)
+    state["status"] = task["status"]
+    state["last_event_status"] = event_status
+    if step == 1:
+        actions = []
+        for call in calls:
+            name = call["name"]
+            if name == "search_neighbors":
+                queries = arguments(call).get("queries")
+                for item in queries if isinstance(queries, list) else []:
+                    center = item.get("center") if isinstance(item, dict) else None
+                    level = center[:2] if isinstance(center, str) else ""
+                    actions.append({"F:": "fine_neighbors", "C:": "coarse_neighbors"}.get(level, name))
+                if not queries:
+                    actions.append(name)
+            else:
+                actions.append(name)
+        state["first_action"] = "predict" if predictions else "+".join(dict.fromkeys(actions))
+    task.update(state=state, active=None)
+    task["elapsed_seconds"] = task.get("elapsed_seconds", 0) + time.monotonic() - started
+    store.commit_step(key, task, {
+        "step_id": step, "generation_index": generation, "accepted_attempt_id": aid,
+        "event_status": event_status, "calls": calls, "results": results,
+        "duplicate_predictions": max(0, len(predictions) - 1),
+        "new_evidence_count": sum(len(r.get("new_evidence", [])) for r in results),
+        "remaining_before": remaining(start, c), "remaining_after": remaining(state, c),
+        "submit_trigger": task.get("submit_trigger"),
+    })
+
+
+def temporary_io(error):
+    if isinstance(error, sqlite3.OperationalError):
+        code = getattr(error, "sqlite_errorcode", None)
+        return code is not None and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_IOERR)
+    return isinstance(error, OSError) and error.errno in (errno.EAGAIN, errno.EBUSY, errno.EINTR, errno.ETIMEDOUT)
 
 
 def run_sample_turns(store, key, data, c, classes, tools, counter):
@@ -1479,7 +1306,7 @@ def run_sample_turns(store, key, data, c, classes, tools, counter):
         task = store.task(key)
         if task["status"] == "submitted":
             return "submitted", None
-        if isinstance(error, (RetryLater, OSError, sqlite3.OperationalError)):
+        if isinstance(error, RetryLater) or temporary_io(error):
             status = "retry_pending"
             task["next_retry_at"] = time.time() + integer(c, "RETRY_COOLDOWN_SECONDS", 60)
             code = "TEMPORARY_API" if isinstance(error, RetryLater) else "LOCAL_IO"
@@ -1504,7 +1331,7 @@ def run_sample_turns(store, key, data, c, classes, tools, counter):
         return status, task.get("next_retry_at")
 
 
-def run_tasks(store, plan, data, c, classes, tools, counter):
+def run_tasks(store, plan, data, c, classes, schemas, counter):
     workers = worker_count(c, "AGENT")
     retry_limit = integer(c, "MAX_RECOVERY_CYCLES_PER_LAUNCH", 3, 1)
     eligible = {"pending", "running", "retry_pending", "config_failure"}
@@ -1518,7 +1345,8 @@ def run_tasks(store, plan, data, c, classes, tools, counter):
     def work(key):
         connection = Store(store.path, initialize=False)
         with closing(connection.db):
-            return key, *run_sample_turns(connection, key, data, c, classes, tools, counter)
+            mode = connection.task(key)["mode"]
+            return key, *run_sample_turns(connection, key, data, c, classes, schemas[mode], counter)
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
         while queue:
@@ -1543,52 +1371,120 @@ def run_tasks(store, plan, data, c, classes, tools, counter):
                     cycles[key] = cycles.get(key, 0) + 1
                     if cycles[key] < retry_limit:
                         queue[key] = retry_at
-                if status == "config_failure" and c.get("_remote"):
-                    # Authentication/protocol settings are shared across the pending samples.
+                if status in ("config_failure", "data_failure"):
                     stop_dispatch = True
             if stop_dispatch:
                 break
 
 
+def cache_isolation(c):
+    """Require backend evidence before any Stage 2 sample or probe can be sent."""
+    if c.get("AGENT_MODEL_MODE") != "api" or not c.get("_remote_identity"):
+        raise ConfigFailure("No verified cache isolation backend for this Stage 2 deployment.")
+    if not c.get("AGENT_CACHE_ISOLATION_REPORT"):
+        raise ConfigFailure("Verified cache isolation is required. Set AGENT_CACHE_ISOLATION_REPORT.")
+    path = config_path(c, "AGENT_CACHE_ISOLATION_REPORT").resolve()
+    if any(part.lower() == "private" for part in path.parts) or path.suffix.lower() != ".json":
+        raise ConfigFailure("Choose a public JSON cache isolation report.")
+    try:
+        report = read_json(path)
+    except (OSError, ValueError) as error:
+        raise ConfigFailure("The public cache isolation report could not be read.") from error
+    groups = report.get("groups", []) if isinstance(report, dict) else []
+    valid = (
+        isinstance(report, dict) and report.get("mechanism") == "deepseek_user_id"
+        and report.get("deployment_sha256") == c["_remote_identity"]
+        and isinstance(report.get("provider_evidence"), str) and bool(report["provider_evidence"].strip())
+        and isinstance(groups, list) and len(groups) >= 2
+    )
+    namespaces = set()
+    for group in groups if isinstance(groups, list) else []:
+        # Each entry represents two fresh namespaces tested with the same long prefix.
+        if not isinstance(group, dict):
+            valid = False
+            break
+        pair = [group.get("a_namespace"), group.get("b_namespace")]
+        counts = [group.get(f"{attempt}_{kind}") for attempt in ("a_first", "a_repeat", "b_first", "b_repeat")
+                  for kind in ("hit", "miss")]
+        if (
+            not all(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value) for value in pair)
+            or len(set(pair)) != 2 or namespaces.intersection(pair)
+            or not all(type(count) is int and count >= 0 for count in counts)
+            or group["a_first_hit"] != 0 or group["b_first_hit"] != 0
+            or min(group["a_first_miss"], group["b_first_miss"],
+                   group["a_repeat_hit"], group["b_repeat_hit"]) <= 0
+        ):
+            valid = False
+            break
+        namespaces.update(pair)
+    if not valid:
+        raise ConfigFailure("The cache isolation report does not verify this deployment.")
+    return {"mechanism": "deepseek_user_id", "verification_sha256": digest(report)}
+
+
+def source_revision():
+    root = str(Path(__file__).resolve().parent)
+    try:
+        revision = subprocess.check_output(["git", "-C", root, "rev-parse", "HEAD"], text=True, timeout=3).strip()
+        status = subprocess.check_output(
+            ["git", "-C", root, "status", "--porcelain"], text=True, timeout=3,
+        )
+        return {"commit": revision, "dirty": bool(status.strip())}
+    except (OSError, subprocess.SubprocessError):
+        return {"commit": None, "dirty": None}
+
+
+def agent_modes(c):
+    modes = csv_values(c, "AGENT_MODES", "fine_only,coarse_only,multi")
+    if not modes or not set(modes) <= MODES:
+        raise ConfigFailure("Invalid Stage 2 modes. Choose fine_only, coarse_only, or multi.")
+    return modes
+
+
 def run(c):
     c = {**c, "AGENT_ENABLE_THINKING": "false"}
+    modes = agent_modes(c)
+    repeats = [int(x) for x in csv_values(c, "AGENT_REPEAT_IDS", "0")]
+    if not repeats:
+        raise ConfigFailure("At least one repeat is required.")
+    isolation = cache_isolation(c)
     folder = config_path(c, "EXPERIMENT_ROOT") / c["EXPERIMENT_ID"]
+    fingerprint = stage_fingerprint(c, "agent")
+    db_path = folder / "experiment.sqlite"
+    if db_path.is_file():
+        with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            existing = db.execute("SELECT value FROM meta WHERE key='config'").fetchone()
+            if existing is not None and json.loads(existing[0]) != fingerprint:
+                raise ConfigFailure("Experiment identity changed. Choose a new experiment ID.")
     with process_lock(folder):
         store = Store(folder / "experiment.sqlite")
-        store.pin("config", stage_fingerprint(c, "agent"))
+        store.pin("config", fingerprint)
+        store.pin("agent_protocol", AGENT_ALGORITHM)
+        store.pin("cache_isolation", isolation)
+        namespace = store.meta("run_namespace") or uuid.uuid4().hex
+        store.pin("run_namespace", namespace)
+        c["_cache_namespaces"] = {mode: f"v40_{namespace}_{mode}" for mode in modes}
+        c["_probe_namespace"] = f"v40_{namespace}_probe"
         record_launch(folder, c, "agent")
         store.recover_sent()
         data = load_search_data(config_path(c, "AGENT_GRAPH_BUILD_DIR"))
         store.pin("graph_manifest", data["manifest_hash"])
         fixed = freeze_inputs(c, data, folder, store)
         classes = fixed["classes"]
-        tools = tool_schemas(classes, c)
-        if (
-            store.meta("prompt_schema") is None
-            and store.db.execute(
-                "SELECT count(*) FROM requests WHERE owner NOT LIKE 'capability:%'"
-            ).fetchone()[0]
-        ):
-            raise ValueError(
-                "Legacy experiment has requests without a pinned prompt identity; use a new experiment ID"
-            )
-        prompts = {m: system_prompt(classes, m) for m in sorted(MODES)}
-        store.pin("prompt_schema", digest({"system": prompts, "tools": tools, "submit": FORCE_SUBMIT}))
-        if store.meta("source_commit") is None:
-            try:
-                revision = subprocess.run(
-                    ["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"],
-                    capture_output=True, check=True, text=True, timeout=2,
-                ).stdout.strip()
-            except (OSError, subprocess.SubprocessError):
-                revision = "unavailable"
-            store.pin("source_commit", revision)
-        counter = TokenCounter(c, tools)
+        schemas = {mode: tool_schemas(classes, c, mode=mode) for mode in sorted(MODES)}
+        prompts = {mode: system_prompt(classes, mode) for mode in sorted(MODES)}
+        schema_hash = digest({mode: ordered_json(tools) for mode, tools in schemas.items()})
+        store.pin("prompt_schema", digest({
+            "system": prompts, "ordered_schema": schema_hash, "retry_prompt": RETRY_PROMPT,
+            "rendering_and_execution": AGENT_ALGORITHM, "cache_mechanism": isolation["mechanism"],
+            "tool_choice": AGENT_TOOL_CHOICE, "thinking": AGENT_THINKING,
+        }))
+        source = store.meta("source_revision")
+        if source is None:
+            source = source_revision()
+            store.pin("source_revision", source)
+        counter = TokenCounter(c)
         store.pin("tokenizer_template", counter.identity)
-        modes = csv_values(c, "AGENT_MODES")
-        repeats = [int(x) for x in csv_values(c, "AGENT_REPEAT_IDS", "0")]
-        if not modes or not set(modes) <= MODES or not repeats:
-            raise ValueError("Invalid modes/repeats")
         plan = []
         known_tasks = store.task_statuses()
         for rp, repeat in enumerate(repeats):
@@ -1600,7 +1496,7 @@ def run(c):
                     plan.append(key)
                     if key not in known_tasks:
                         state = make_sample_state(
-                            data, target["fine_id"], mode, classes, c, counter
+                            data, target["fine_id"], mode, classes, c, counter, repeat=repeat, schemas=schemas[mode],
                         )
                         store.save_task(
                             key,
@@ -1627,8 +1523,14 @@ def run(c):
                 "algorithm": AGENT_ALGORITHM,
                 "thinking_request": AGENT_THINKING,
                 "tool_choice": AGENT_TOOL_CHOICE,
-                "git_commit_sha": store.meta("source_commit"),
-                "tool_schema_sha256": digest(tools),
+                "git_commit_sha": source["commit"],
+                "git_dirty": source["dirty"],
+                "last_launch_source": source_revision(),
+                "tool_schema_sha256": schema_hash,
+                "cache_isolation": isolation,
+                "run_namespace": namespace,
+                "mode_namespaces": c["_cache_namespaces"],
+                "probe_namespace_prefix": c["_probe_namespace"],
                 "system_prompt_sha256_by_mode": {m: digest(text) for m, text in prompts.items()},
                 "config_hash": store.meta("config"),
                 "graph_manifest_sha256": data["manifest_hash"],
@@ -1643,15 +1545,26 @@ def run(c):
                 modes=modes,
                 repeat_ids=repeats,
                 plan=plan,
+                cache_isolation=isolation,
+                run_namespace=namespace,
+                mode_namespaces=c["_cache_namespaces"],
+                probe_namespace_prefix=c["_probe_namespace"],
             ),
         )
         with api_runtime(c, "AGENT") as runtime:
-            verify_tool_capability(store, runtime, classes, tools, counter)
+            verify_tool_capability(store, runtime, classes, schemas, counter)
             manifest = read_json(folder / "manifest.json")
             manifest["deployment"] = store.meta("AGENT_deployment")
             manifest["prompt_schema_sha256"] = store.meta("prompt_schema")
             write_json(folder / "manifest.json", manifest)
-            run_tasks(store, plan, data, runtime, classes, tools, counter)
+            dispatch_started = time.monotonic()
+            try:
+                run_tasks(store, plan, data, runtime, classes, schemas, counter)
+            finally:
+                elapsed = store.meta("inference_wall_seconds", 0) + time.monotonic() - dispatch_started
+                store.set_meta("inference_wall_seconds", elapsed)
+                manifest["inference_wall_seconds"] = elapsed
+                write_json(folder / "manifest.json", manifest)
         store.export(folder / "exports")
         incomplete = sum(
             status not in ("submitted", "protocol_failure", "context_failure")
@@ -1670,6 +1583,10 @@ def main():
     parser.add_argument("--target-plan", help="Use an existing evaluation node plan")
     parser.add_argument("--experiment-id")
     args = parser.parse_args()
+    try:
+        agent_modes(load_env(args.env))
+    except ConfigFailure as error:
+        parser.error(str(error))
     c = load_env(args.env, model_stage="AGENT")
     if args.experiment_id:
         c["EXPERIMENT_ID"] = args.experiment_id
@@ -1691,19 +1608,8 @@ def main():
                 time.sleep(integer(c, "RETRY_COOLDOWN_SECONDS", 60))
         except StageBusy as error:
             raise SystemExit(str(error)) from None
-        except Exception as e:
-            folder = config_path(c, "EXPERIMENT_ROOT") / c["EXPERIMENT_ID"]
-            with process_lock(folder):
-                store = Store(folder / "experiment.sqlite")
-                store.failure(
-                    owner="startup",
-                    code=type(e).__name__,
-                    message=str(e),
-                    traceback=traceback.format_exc(),
-                    exposed=False,
-                )
-                store.export(folder / "exports")
-            raise
+        except ConfigFailure as error:
+            raise SystemExit(str(error)) from None
     raise SystemExit(2)
 
 

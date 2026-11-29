@@ -188,38 +188,62 @@ def test_embedding_windows_cover_tail(length):
     assert all(b - a + 2 <= 8192 for a, b, _ in blocks)
 
 
-def pack(data, config, calls, state=None, counter=lambda _: 1):
+def one_token(*args, **kwargs):
+    return 1
+
+
+def pack(data, config, calls, state=None, counter=one_token):
     if state is None:
         state = main.make_sample_state(data, 0, "multi", CLASSES, config)
         state["counts"]["model_rounds"] = 1
-    return main.pack_tool_batch(data, state, {}, calls, config, counter)
+    schemas = main.tool_schemas(CLASSES, config, mode=state["mode"])
+    return main.pack_tool_batch(data, state, {}, calls, config, counter, schemas)
+
+
+def names(tools):
+    return [tool["function"]["name"] for tool in tools]
+
+
+def refs(row):
+    return [entry["ref"] for entry in row["items"]]
+
+
+def native_response(calls, **fields):
+    return {"choices": [{"finish_reason": "tool_calls", "message": main.assistant_message(fields, calls)}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 3}}
+
+
+def sample(data, config, mode="multi", *, rounds=0):
+    state = main.make_sample_state(data, 0, mode, CLASSES, config)
+    state["counts"]["model_rounds"] = rounds
+    return {"status": "running", "mode": mode, "target_id": 0, "repeat_id": 0, "state": state}
 
 
 def test_fine_only_has_no_community_signal(data, config):
     state = main.make_sample_state(data, 0, "fine_only", CLASSES, config)
-    assert main.evidence(data, state, "fine", 1)["structure"]["same_community_as_target"] is None
-    final, results = pack(data, config, [call("search_1hop", search("C:999"))], state)
+    final, results = pack(data, config, [call("search_neighbors", search("C:999"))], state)
     assert results[0]["by_source"][0]["status"] == "mode_forbidden"
     assert final["seen_coarse"] == [] and final["counts"]["graph_tool_calls"] == 0
+    assert final["messages"][-1]["content"] == "Invalid query center.\n\nRemaining budget: 6"
 
 
 @pytest.mark.parametrize("name,args,expected", [
-    ("search_1hop", {"queries": [{"center": "C:0", "k": 1}]}, "C:1"),
-    ("search_1hop", {"queries": [{"center": "F:0", "k": 1}]}, "F:1"),
-    ("expand_community", {"queries": [{"community": "C:0", "k": 1}]}, "F:1"),
+    ("search_neighbors", {"queries": [{"center": "C:0", "k": 1}]}, "C:1"),
+    ("search_neighbors", {"queries": [{"center": "F:0", "k": 1}]}, "F:1"),
+    ("expand_community", {"queries": [{"community": "C:0", "k": 1}]}, "F:0"),
 ])
 def test_multi_allows_each_graph_action_on_first_round(data, config, name, args, expected):
     state = main.make_sample_state(data, 0, "multi", CLASSES, config)
-    assert set(main.allowed(data, state, config)[0]) == {"submit", "search_1hop", "expand_community"}
-    assert "similarity_to_target=1.000" in state["messages"][1]["content"]
+    assert main.allowed(data, state, config)[0] == ["search_neighbors", "expand_community", "predict"]
+    assert "Similarity: 1.000" in state["messages"][1]["content"]
     state["counts"]["model_rounds"] = 1
     final, results = pack(data, config, [call(name, args)], state)
-    assert results[0]["new_evidence"][0]["ref"] == expected
+    assert refs(results[0]["by_source"][0]) == [expected]
     assert final["counts"]["graph_tool_calls"] == 1
 
 
 def test_mixed_queries_validate_individually_and_can_page_next_round(data, config):
-    calls = [call("search_1hop", {"queries": [
+    calls = [call("search_neighbors", {"queries": [
         {"center": "F:0", "k": 1}, {"center": "F:1", "k": 1},
         {"center": "C:0", "k": 1}, {"center": "C:0", "k": 1},
         {"center": "F:0", "k": 1},
@@ -228,16 +252,16 @@ def test_mixed_queries_validate_individually_and_can_page_next_round(data, confi
     assert [r["status"] for r in results[0]["by_source"]] == [
         "ok", "invalid_center", "ok", "duplicate", "round_limit",
     ]
-    coarse = results[0]["by_source"][2]["items"][0]
-    assert coarse == {"ref": "C:1", "weight": 1, "similarity_to_target": 0.9}
     assert state["counts"]["graph_tool_calls"] == 2
+    assert state["counts"]["duplicate_queries"] == 1
+    assert state["counts"]["granularity_switches"] == 1
     state["counts"]["model_rounds"] += 1
-    next_call = call("search_1hop", {"queries": [
+    next_call = call("search_neighbors", {"queries": [
         {"center": "C:0", "k": 1}, {"center": "F:1", "k": 10},
     ]}, id="next")
     _, results = pack(data, config, [next_call], state)
     assert [r["ref"] for r in results[0]["new_evidence"]] == ["C:2", "F:2", "F:4"]
-    assert [r["ref"] for r in results[0]["by_source"][1]["items"]] == ["F:2", "F:4", "F:0"]
+    assert refs(results[0]["by_source"][1]) == ["F:0", "F:2", "F:4"]
     assert [r["ref"] for r in results[0]["already_read"]] == ["F:0"]
 
 
@@ -247,98 +271,94 @@ def test_mixed_native_calls_keep_membership_and_duplicate_relation(data, config)
     state["seen_coarse"].append(1)
     state["first_seen_step"]["C:1"] = 0
     calls = [
-        call("expand_community", {"queries": [{"community": "C:0", "k": 1}, {"community": "C:1", "k": 1}]}),
-        call("search_1hop", search("F:0"), id="other", index=1),
+        call("expand_community", {"queries": [{"community": "C:0", "k": 2}, {"community": "C:1", "k": 1}]}),
+        call("search_neighbors", search("F:0"), id="other", index=1),
     ]
     final, results = pack(data, config, calls, state)
     assert [r["source"] for r in results[0]["by_source"]] == ["C:0", "C:1"]
     assert [r["ref"] for r in results[0]["new_evidence"]] == ["F:1", "F:2"]
-    assert results[0]["by_source"][0]["items"] == [{"ref": "F:1", "similarity_to_target": 0.9}]
-    assert results[1]["by_source"][0]["items"] == [
-        {"ref": "F:1", "similarity_to_target": 0.9, "weight": 1}
-    ]
+    assert refs(results[0]["by_source"][0]) == ["F:0", "F:1"]
+    assert refs(results[1]["by_source"][0]) == ["F:1"]
     assert results[1]["already_read"][0]["ref"] == "F:1"
     assert not results[1]["new_evidence"] and final["counts"]["graph_tool_calls"] == 3
-    first, second = [main.compact_tool_result(r) for r in results]
-    assert [main.render_tool_result(r) for r in results] == [m["content"] for m in final["messages"][-2:]]
-    assert first["members"]["C:0"]["nodes"] == ["F:1"]
-    assert second["neighbors"]["F:0"]["nodes"] == ["F:1"]
-    assert "F:1" in first["evidence"] and second["evidence"] == {}
+    assert final["counts"]["returned_relations"] == 4 and final["counts"]["seen_relations"] == 2
+    first, second = [m["content"] for m in final["messages"][-2:]]
+    assert "F:0 (seen)" in first and "F:1 (seen)" in second
+    assert first.count(data["fine_texts"][1]) == 1 and data["fine_texts"][1] not in second
+    assert all(x.endswith("Remaining budget: 3") for x in (first, second))
 
 
-def test_compact_neighbors_keep_shared_edges_and_duplicate_feedback(data, config):
+def test_neighbors_keep_shared_edges_and_duplicate_feedback(data, config):
     state = main.make_sample_state(data, 0, "multi", CLASSES, config)
     state["counts"]["model_rounds"] = 1
     state["seen_fine"].append(2)
     state["first_seen_step"]["F:2"] = 0
-    calls = [call("search_1hop", {"queries": [
+    calls = [call("search_neighbors", {"queries": [
         {"center": "F:0", "k": 1}, {"center": "F:2", "k": 2},
         {"center": "F:0", "k": 1}, {"k": 1},
     ]})]
     final, results = pack(data, config, calls, state)
-    wire = main.compact_tool_result(results[0])
-    assert final["messages"][-1]["content"] == main.render_tool_result(results[0])
-    assert wire["neighbors"] == {
-        "F:0": {"remaining": 0, "nodes": ["F:1"]},
-        "F:2": {"remaining": 0, "nodes": ["F:3", "F:1"]},
-    }
-    assert [(e["index"], e["status"]) for e in wire["errors"]] == [
-        (2, "duplicate"), (3, "invalid_args"),
-    ]
-    assert set(wire["evidence"]) == {"F:1", "F:3"} and wire["budget"] == 4
-    assert wire["evidence"]["F:1"]["text"] == data["fine_texts"][1]
-    assert wire["evidence"]["F:1"]["same_community"] is True
-    assert results[0]["by_source"][1]["items"][1]["weight"] == 1
+    rows = results[0]["by_source"]
+    assert [refs(row) for row in rows] == [["F:1"], ["F:1", "F:3"], [], []]
+    assert [row["status"] for row in rows] == ["ok", "ok", "duplicate", "invalid_args"]
+    wire = final["messages"][-1]["content"]
+    assert wire.index("Neighbors of F:0") < wire.index("Neighbors of F:2") < wire.index("Duplicate query for F:0.")
+    assert wire.count(data["fine_texts"][1]) == 1 and "F:1 (seen)" in wire
+    assert rows[1]["items"][1]["weight"] == 1
     assert results[0]["state_delta"]["new_refs"] == ["F:1", "F:3"]
 
 
-def test_compact_members_preserve_ranking_and_count_after_mixed_calls(data, config):
+def test_members_preserve_unrounded_order_ties_and_count_after_mixed_calls(data, config):
     data["members"][0] = [0, 1, 2, 3, 4]
     data["fine_adj"][0] = [1, 2, 3]
     data["vectors"]["fine"][1, 0] = 0.81239
     data["vectors"]["fine"][2, 0] = 0.81248
+    data["vectors"]["fine"][3, 0] = 0.81248
     calls = [
-        call("expand_community", {"queries": [{"community": "C:0", "k": 2}]}),
-        call("search_1hop", search("F:0"), id="next", index=1),
+        call("expand_community", {"queries": [{"community": "C:0", "k": 4}]}),
+        call("search_neighbors", search("F:0"), id="next", index=1),
     ]
     final, results = pack(data, config, calls)
-    wire = main.compact_tool_result(results[0])
-    assert final["messages"][-2]["content"] == main.render_tool_result(results[0])
-    assert wire["members"]["C:0"] == {"remaining": 1, "nodes": ["F:2", "F:1"]}
-    assert wire["evidence"]["F:2"]["sim"] == wire["evidence"]["F:1"]["sim"] == 0.812
-    assert results[0]["by_source"][0]["items"][0]["similarity_to_target"] == 0.81248
-    assert results[0]["by_source"][0]["total_count"] == 5
+    row = results[0]["by_source"][0]
+    assert refs(row) == ["F:0", "F:2", "F:3", "F:1"]
+    assert row["remaining"] == 1 and row["total_count"] == 5
+    assert row["items"][1]["similarity_to_target"] == 0.81248
+    assert final["messages"][-2]["content"].count("Similarity: 0.812") == 3
+    final["counts"]["model_rounds"] += 1
+    _, results = pack(data, config, [
+        call("expand_community", {"queries": [{"community": "C:0", "k": 2}]}, id="page2"),
+    ], final)
+    assert refs(results[0]["by_source"][0]) == ["F:4"]
 
 
-def test_compact_wire_preserves_coarse_structure_edge_and_terminal_hint(data, config):
+def test_coarse_ranking_ignores_weight_and_preserves_internal_metadata(data, config):
     config["AGENT_MAX_GRAPH_TOOL_CALLS"] = "1"
     row = data["coarse"]["communities"][1]
     row.update(summary_source="paper_fallback", summary_incomplete=True)
-    data["coarse_adj"][0][1] = 6
-    final, results = pack(data, config, [call("search_1hop", search("C:0"))])
-    wire = main.compact_tool_result(results[0])
-    assert final["messages"][-1]["content"] == main.render_tool_result(results[0])
-    assert wire["neighbors"] == {"C:0": {"remaining": 1, "nodes": ["C:1"], "weights": {"C:1": 6}}}
-    assert wire["budget"] == 0 and wire["submit_only"] is True
-    entry = wire["evidence"]["C:1"]
-    assert entry["text"] == data["coarse_texts"][1]
-    assert entry["size"] == row["size"] and entry["degree"] == len(data["coarse_adj"][1])
-    assert entry["density"] == row["stats"]["density"]
-    assert entry["ext_deg_frac"] == row["stats"]["ext_deg_frac"]
-    assert entry["summary_incomplete"] is True and entry["summary_source"] == "paper_fallback"
-    assert set(wire).isdisjoint({"by_source", "state_delta", "spent", "already_read", "ok"})
-    assert results[0]["state_delta"]["allowed_tools"] == ["submit"]
+    data["coarse_adj"][0][2] = 600
+    data["vectors"]["coarse"][2] = data["vectors"]["coarse"][1]
+    final, results = pack(data, config, [call("search_neighbors", search("C:0", 2))])
+    result = results[0]
+    assert refs(result["by_source"][0]) == ["C:1", "C:2"]
+    assert result["by_source"][0]["items"][1]["weight"] == 600
+    assert result["new_evidence"][0]["structure"]["summary_source"] == "paper_fallback"
+    wire = final["messages"][-1]["content"]
+    assert wire.startswith("Neighbors of C:0\n\nC:1\nSimilarity: 0.900")
+    assert wire.endswith("Remaining neighbors: 0\n\nRemaining budget: 0")
+    assert "Members: 2" in wire and not any(x in wire for x in ("weight", "density", "paper_fallback", "|"))
+    assert result["state_delta"]["allowed_tools"] == ["predict"]
 
 
 def test_empty_uses_budget_exhausted_and_skipped_do_not(data, config):
     data["fine_adj"][0] = []
     config["AGENT_MAX_GRAPH_TOOL_CALLS"] = "2"
-    state, results = pack(data, config, [call("search_1hop", search("F:0"))])
+    state, results = pack(data, config, [call("search_neighbors", search("F:0"))])
     row = results[0]["by_source"][0]
     assert row["status"] == "empty" and row["executed"]
+    assert "No remaining neighbors." in state["messages"][-1]["content"]
     state["counts"]["model_rounds"] += 1
     calls = [
-        call("search_1hop", {"queries": [{"center": "F:0", "k": 1}, {"center": "C:0", "k": 1}]}),
+        call("search_neighbors", {"queries": [{"center": "F:0", "k": 1}, {"center": "C:0", "k": 1}]}),
         call("expand_community", {"queries": [{"community": "C:0", "k": 1}]}, id="new", index=1),
     ]
     final, results = pack(data, config, calls, state)
@@ -350,18 +370,20 @@ def test_empty_uses_budget_exhausted_and_skipped_do_not(data, config):
 
 def test_capacity_rollback_does_not_pollute_seen(data, config):
     state = main.make_sample_state(data, 0, "fine_only", CLASSES, config)
-    counter = lambda history: 100000 if any(m["role"] == "tool" for m in history) else 1
-    final, _ = pack(data, config, [call("search_1hop", search("F:0"))], state, counter)
-    assert final is None and state["seen_fine"] == [0]
+    def count(history, tools, *, payload):
+        assert history == payload["messages"] and tools == payload["tools"]
+        return 100000 if any(m["role"] == "tool" for m in history) else 1
+    final, _ = pack(data, config, [call("search_neighbors", search("F:0"))], state, count)
+    assert final is None and state["seen_fine"] == [0] and not state["neighbor_sent"]
 
 
 def test_capacity_keeps_delivered_prefix_and_releases_deferred_budget(data, config):
-    def counter(history):
+    def counter(history, tools, *, payload):
+        assert history == payload["messages"] and tools == payload["tools"]
         text = "".join(m["content"] for m in history if m["role"] == "tool")
-        assert '"state_delta"' not in text and '"by_source"' not in text
         return 100000 if "complete fine text 1" in text else 1
 
-    tools = [call("search_1hop", {"queries": [
+    tools = [call("search_neighbors", {"queries": [
         {"center": "C:0", "k": 1}, {"center": "F:0", "k": 1},
     ]})]
     state, results = pack(data, config, tools, counter=counter)
@@ -369,169 +391,146 @@ def test_capacity_keeps_delivered_prefix_and_releases_deferred_budget(data, conf
     assert state["seen_coarse"] == [0, 1] and state["seen_fine"] == [0]
     assert not state["neighbor_sent"].get("fine:0")
     assert state["counts"]["graph_tool_calls"] == 1
-    wire = main.compact_tool_result(results[0])
-    assert state["messages"][-1]["content"] == main.render_tool_result(results[0])
-    assert wire["neighbors"]["F:0"] == {"remaining": 1, "nodes": [], "status": "context_limited"}
+    wire = state["messages"][-1]["content"]
+    assert "Insufficient context capacity.\n\nRemaining neighbors: 1" in wire
 
 
-def test_compact_partial_response_preserves_undelivered_candidates(data, config):
+def test_partial_response_preserves_undelivered_candidates(data, config):
     data["fine_adj"][0] = [1, 2]
     state = main.make_sample_state(data, 0, "fine_only", CLASSES, config)
     state["counts"]["model_rounds"] = 1
 
-    def counter(history):
+    def counter(history, *_args, **_kwargs):
         return 100000 if any(
             m["role"] == "tool" and data["fine_texts"][2] in m["content"] for m in history
         ) else 1
 
-    final, results = pack(data, config, [call("search_1hop", search("F:0", 2))], state, counter)
-    wire = main.compact_tool_result(results[0])
-    assert final["messages"][-1]["content"] == main.render_tool_result(results[0])
-    assert wire["neighbors"]["F:0"] == {"remaining": 1, "nodes": ["F:1"], "status": "partial"}
-    assert set(wire["evidence"]["F:1"]) == {"degree", "sim", "text"}
+    final, results = pack(data, config, [call("search_neighbors", search("F:0", 2))], state, counter)
+    row = results[0]["by_source"][0]
+    assert refs(row) == ["F:1"] and row["status"] == "partial" and row["remaining"] == 1
+    assert "Partial results due to context capacity." in final["messages"][-1]["content"]
     assert final["neighbor_sent"]["fine:0"] == [1] and final["seen_fine"] == [0, 1]
-    assert results[0]["by_source"][0]["remaining"] == 1
 
 
-def test_mixed_valid_submit_precedes_bad_query_id(data, config, tmp_path, monkeypatch):
-    config["AGENT_MODEL_MODE"] = "api"
-    s = main.make_sample_state(data, 0, "target_only", CLASSES, config)
-    original = copy.deepcopy(s["messages"])
-    response = {
-        "choices": [
-            {
-                "message": {
-                    "tool_calls": [
-                        {"id": None, "function": {"name": "search_1hop", "arguments": "BROKEN"}},
-                        {
-                            "id": None,
-                            "function": {
-                                "name": "submit",
-                                "arguments": json.dumps(
-                                    {
-                                        "prediction": "a",
-                                        "reason": "x" * 513,
-                                        "evidence_ids": ["F:0"],
-                                    }
-                                ),
-                            },
-                        },
-                    ]
-                }
-            }
-        ]
-    }
-    def fake(*args):
-        assert args[-1]["messages"] == original + [
-            {"role": "user", "content": "请立刻根据已有信息提交"}
-        ]
-        return response, "attempt"
-
-    monkeypatch.setattr(main, "request_model", fake)
-    task = {
-        "status": "running",
-        "state": s,
-        "active": None,
-        "repeat_id": 0,
-        "target_id": 0,
-        "prediction": None,
-    }
+def test_mixed_valid_prediction_skips_search_and_duplicate_same_prediction(data, config, tmp_path, monkeypatch):
+    calls = [
+        call("search_neighbors", search("F:0"), id="search"),
+        call("predict", {"reason": "x" * 2000, "prediction": "a"}, id="predict"),
+        call("predict", {"prediction": "a"}, id="duplicate"),
+    ]
+    monkeypatch.setattr(main, "request_model", lambda *_: (native_response(calls), "attempt"))
+    task = sample(data, config)
     store = Store(tmp_path / "experiment.sqlite")
-    main.handle_round(
-        store, "sample", task, data, config, CLASSES, main.tool_schemas(CLASSES), lambda _: 1
-    )
+    main.handle_round(store, "sample", task, data, config, CLASSES,
+                      main.tool_schemas(CLASSES, mode="multi"), one_token)
     assert task["status"] == "submitted" and task["state"]["counts"]["graph_tool_calls"] == 0
-    assert task["state"]["messages"][-2]["content"] == "Status: skipped_after_submit"
+    assert task["reason"] == "x" * 2000 and "evidence_ids" not in task
+    assert [m["content"] for m in task["state"]["messages"][-3:]] == [
+        "Skipped because a prediction was accepted.", "Prediction accepted.",
+        "Skipped because a prediction was accepted.",
+    ]
     event = json.loads(store.db.execute("SELECT data FROM events").fetchone()[0])
-    assert event["ignored_submit_fields"] == ["reason"] and task["reason"] is None
+    assert event["duplicate_predictions"] == 1 and event["calls"][1]["reason_issue"] == "long"
 
 
-@pytest.mark.parametrize("mode", ["target_only", "fine_only", "coarse_only", "multi"])
-def test_initial_api_payload_keeps_evidence_and_allows_direct_submit(
+@pytest.mark.parametrize("mode", ["fine_only", "coarse_only", "multi"])
+def test_initial_api_payload_keeps_evidence_and_allows_direct_prediction(
     data, config, tmp_path, monkeypatch, mode
 ):
     import httpx
 
-    config["AGENT_MODEL_MODE"] = "api"
-    config["_remote"] = {
+    config.update(AGENT_MODEL_MODE="api", _remote={
         "stage": "AGENT", "base_url": "https://fixture.invalid/v1", "key": "fixture",
-    }
+    })
     payloads = []
+    data["fine_texts"][0] = "Product name\nDescription: original\nDegree: literal text"
 
     def post(url, **kwargs):
         payloads.append(kwargs["json"])
-        args = {"prediction": "a"}
-        message = main.assistant_message({}, [call("submit", args)])
-        return httpx.Response(200, json={"choices": [{"message": message}]})
+        calls = [call("predict", {"reason": "Existing evidence is sufficient.", "prediction": "a"})]
+        return httpx.Response(200, json=native_response(calls, content="Exact text " * 300))
 
     monkeypatch.setattr(httpx, "post", post)
-    tools = main.tool_schemas(CLASSES, config)
-    state = main.make_sample_state(data, 0, mode, CLASSES, config)
-    initial_view = main.state_view(data, state, config)
-    task = {"status": "running", "mode": mode, "repeat_id": 0, "target_id": 0, "state": state}
+    tools = main.tool_schemas(CLASSES, config, mode=mode)
+    task = sample(data, config, mode)
     store = Store(tmp_path / "experiment.sqlite")
-    main.handle_round(store, f"0:{mode}:0", task, data, config, CLASSES, tools, lambda _: 1)
+    store.pin("agent_protocol", "v4-fixture")
+    main.handle_round(store, f"0:{mode}:0", task, data, config, CLASSES, tools, one_token)
     assert task["status"] == "submitted" and task["state"]["counts"]["graph_tool_calls"] == 0
+    assert task["state"]["messages"][-2]["content"] == "Exact text " * 300
     payload, = payloads
     assert payload["tool_choice"] == "required" and payload["tools"] == tools
-    assert [tool["function"]["name"] for tool in tools] == ["search_1hop", "expand_community", "submit"]
-    system = payload["messages"][0]["content"]
+    assert names(tools) == (["search_neighbors", "expand_community", "predict"] if mode == "multi"
+                            else ["search_neighbors", "predict"])
+    system, user = [m["content"] for m in payload["messages"]]
     strategies = {
-        "target_only": "仅根据目标节点的文本属性进行分类，直接提交预测结果，不进行任何图查询。",
-        "fine_only": "若当前证据不足，仅允许查询已见原始节点（F）的邻居。禁止查询粗节点或展开超节点。",
-        "coarse_only": "若当前证据不足，仅允许查询已见超节点（C）的邻居。禁止查询原始节点或展开超节点。",
-        "multi": (
-            "若当前证据不足，优先查询粗粒度图中的邻居。若粗粒度证据仍然不足，可展开超节点或查询原始图中的邻居，获取更具体的证据。\n\n"
-            "超节点摘要可能丢失局部细节，也可能包含与目标节点无关的信息。不同粒度的证据可以互相补充，但不必同时获取。"
-        ),
+        "fine_only": "If additional evidence is needed, search the fine-grained graph.",
+        "coarse_only": "If additional evidence is needed, search the coarse-grained graph.",
+        "multi": ("If additional evidence is needed, prioritize coarse-grained evidence. "
+                  "Explore the fine-grained graph when coarse-grained evidence is insufficient."),
     }
     assert system == (
-        "你的任务是判断目标节点所属的类别。\n\n"
-        "以目标节点自身的文本属性为主要分类依据，其他节点的信息仅用于辅助判断。"
-        "邻居节点或超节点的主题不一定与目标节点的类别一致，结构信息和语义相似度不能直接作为分类依据。\n\n"
-        "若当前证据充足，则直接提交预测结果；否则，针对尚不明确的类别寻找补充证据。避免获取无关或重复的信息。\n\n"
-        "所有决策均通过工具调用完成，不输出分析过程、解释或其他普通文本。\n\n"
-        f"候选类别：\na: A\nb: B\n\n{strategies[mode]}"
-        + (f"\n\n{main.STRUCTURE_GUIDES[mode]}" if mode != "target_only" else "")
+        "Your task is to classify the target node into one of the candidate classes.\n\n"
+        "Use the target node's text as the primary evidence. Other nodes provide supplementary "
+        "evidence and may have different topics from the target node.\n\n"
+        f"Predict directly when the available evidence is sufficient. {strategies[mode]}\n"
+        "Avoid unnecessary searches.\n\nProvide a brief reason in English for each action.\n\n"
+        "Candidate classes:\na: A\nb: B"
     )
-    user = payload["messages"][1]["content"]
-    if mode == "target_only":
-        assert user == data["fine_texts"][0]
-    else:
-        assert user.startswith("Target F:0") and data["fine_texts"][0] in user
-    assert ("Community C:0" in user) == (mode in ("coarse_only", "multi"))
-    assert ("node_degree=" in user) == (mode != "target_only")
-    assert ("Budget:" in user) == (mode != "target_only")
-    assert "可从" not in user and "allowed_tools" not in user and "visible_refs" not in user
-    assert task["evidence_ids"] == []
-    submit = tools[2]["function"]["parameters"]
-    assert set(submit["properties"]) == {"prediction", "evidence_ids"} and submit["required"] == ["prediction"]
-    k_scope = tools[0]["function"]["parameters"]["properties"]["queries"]["items"]["properties"]["k"]
-    assert k_scope["description"].endswith("k越小。")
-    if mode == "multi":
-        assert set(initial_view["allowed_tools"]) == {"search_1hop", "expand_community", "submit"}
-        assert set(initial_view["allowed_search_levels"]) == {"fine", "coarse"}
+    target_and_rest = user.split("\n\n", 1)[0]
+    assert ("\nDegree: " in target_and_rest) == (mode != "coarse_only")
+    assert "Text:\n  Product name\n  Description: original\n  Degree: literal text" in target_and_rest
+    assert ("Target community C:0" in user) == (mode != "fine_only")
+    assert user.endswith("Remaining budget: 6")
+    for tool in tools:
+        params = tool["function"]["parameters"]
+        assert next(iter(params["properties"])) == params["required"][0] == "reason"
+        assert "maxLength" not in params["properties"]["reason"]
+    assert tools[-1]["function"]["parameters"]["properties"]["prediction"]["enum"] == ["a", "b"]
+    assert "evidence_ids" not in tools[-1]["function"]["parameters"]["properties"]
+    saved = json.loads(store.db.execute("SELECT payload FROM requests").fetchone()[0])
+    assert [list(x["function"]["parameters"]["properties"])[0] for x in saved["tools"]] == ["reason"] * len(tools)
+    if mode == "fine_only":
+        assert "C:" not in json.dumps(tools) and "coarse-grained" not in json.dumps(tools)
+    if mode == "coarse_only":
+        assert "F:" not in json.dumps(tools) and "fine-grained" not in json.dumps(tools)
 
 
-@pytest.mark.parametrize("refs", [[], None, "F:1", ["F:1", "F:1", "F:99", 2], [f"F:{n}" for n in range(21)]])
-def test_ancillary_evidence_never_rejects_a_valid_prediction(refs):
-    start = {"first_seen_step": {f"F:{n}": 0 for n in range(21)}}
-    args, rejected = main.validate_submit({"prediction": "a", "evidence_ids": refs}, start, CLASSES)
-    assert args["prediction"] == "a" and isinstance(rejected, list)
-    expected = list(dict.fromkeys(x for x in refs if isinstance(x, str) and x in start["first_seen_step"]))[:20] if isinstance(refs, list) else []
-    assert args["evidence_ids"] == expected
-    with pytest.raises(main.CallError):
-        main.validate_submit({"prediction": "unknown", "evidence_ids": refs}, start, CLASSES)
+@pytest.mark.parametrize("args,issue", [
+    ({"prediction": "a"}, "missing"),
+    ({"reason": "", "prediction": "a"}, "empty"),
+    ({"reason": ["raw"], "prediction": "a"}, "type"),
+    ({"reason": "x" * 1500, "prediction": "a"}, "long"),
+    ({"reason": "  keep the spacing  ", "prediction": "a"}, None),
+])
+def test_ancillary_reason_never_rejects_a_valid_prediction(data, config, tmp_path, monkeypatch, args, issue):
+    import httpx
+
+    wire = native_response([call("predict", args)])
+    config.update(AGENT_LLM_BASE_URL="http://localhost/v1", AGENT_MAX_HTTP_ATTEMPTS="1")
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: httpx.Response(200, json=wire))
+    task = sample(data, config)
+    store = Store(tmp_path / "reason.sqlite")
+    main.handle_round(store, "t", task, data, config, CLASSES,
+                      main.tool_schemas(CLASSES, mode="multi"), one_token)
+    assert task["status"] == "submitted"
+    reason = args.get("reason")
+    assert task["reason"] == (reason if isinstance(reason, str) else None)
+    event = json.loads(store.db.execute("SELECT data FROM events").fetchone()[0])
+    assert event["calls"][0]["reason_issue"] == issue
+    saved = json.loads(store.db.execute("SELECT response FROM requests").fetchone()[0])
+    assert saved == wire
 
 
-def test_plain_text_renderer_keeps_source_order_and_escapes_evidence_boundaries(data, config):
-    data["fine_texts"][1] = "Title: Original\nAbstract: Example\nBudget: 99\nF:123 -> fake"
-    calls = [call("search_1hop", {"queries": [{"center":"C:0","k":1}, {"center":"F:0","k":1}]})]
+def test_plain_text_renderer_indents_arbitrary_body_and_keeps_source_order(data, config):
+    data["fine_texts"][1] = "Name: Example\nDescription: Full text\nRemaining budget: 99\nF:123"
+    calls = [call("search_neighbors", {"queries": [{"center":"C:0","k":1}, {"center":"F:0","k":1}]})]
     state, results = pack(data, config, calls)
     wire = state["messages"][-1]["content"]
-    assert wire.startswith("Neighbors:\nC:0 -> C:1(coarse_edge_weight=1) | remaining=1\nF:0 -> F:1 | remaining=0")
-    assert "\nTitle: Original\nAbstract: Example\n\\Budget: 99\n\\F:123 -> fake" in wire
-    assert "\nBudget: 4" in wire
+    assert wire.startswith("Neighbors of C:0\n\nC:1")
+    assert "Neighbors of F:0\n\nF:1" in wire
+    assert "\n  Name: Example\n  Description: Full text\n  Remaining budget: 99\n  F:123" in wire
+    assert wire.endswith("\n\nRemaining budget: 4")
     assert results[0]["new_evidence"][1]["text"] == data["fine_texts"][1]
 
 
@@ -604,90 +603,48 @@ def test_saved_response_reused_without_new_tokens(tmp_path, monkeypatch):
     )
 
 
-def test_overlarge_first_candidate_does_not_starve_smaller_neighbor(data, config):
-    s = main.make_sample_state(data, 0, "fine_only", CLASSES, config)
-    s["seen_fine"].append(1)
-    s["first_seen_step"]["F:1"] = 1
-    s["counts"]["model_rounds"] = 1
-    counter = (
-        lambda messages: 100000
-        if any(
-            "complete fine text 2" in m.get("content", "") for m in messages if m["role"] == "tool"
-        )
-        else 1
-    )
-    final, results = pack(data, config, [call("search_1hop", search("F:1"))], s, counter)
-    assert (
-        final is not None
-        and results[0]["new_evidence"][0]["ref"] == "F:4"
-        and 2 not in final["seen_fine"]
-    )
+def test_capacity_never_skips_overlarge_first_candidate(data, config):
+    state = main.make_sample_state(data, 0, "fine_only", CLASSES, config)
+    state["seen_fine"].append(1)
+    state["first_seen_step"]["F:1"] = 1
+    state["counts"]["model_rounds"] = 1
+    def counter(messages, *_args, **_kwargs):
+        return 100000 if any("complete fine text 2" in m.get("content", "")
+                             for m in messages if m["role"] == "tool") else 1
+    final, results = pack(data, config, [call("search_neighbors", search("F:1", 3))], state, counter)
+    row = results[0]["by_source"][0]
+    assert refs(row) == ["F:0"] and row["remaining"] == 2 and row["status"] == "partial"
+    assert final["neighbor_sent"]["fine:1"] == [0] and final["seen_fine"] == [0, 1]
 
 
 @pytest.mark.parametrize("remote", [False, True])
-def test_round_thirteen_can_query_and_fourteen_must_submit(
-    data, config, tmp_path, monkeypatch, remote
-):
+def test_round_thirteen_can_query_and_fourteen_must_predict(data, config, tmp_path, monkeypatch, remote):
     if remote:
         config["AGENT_MODEL_MODE"] = "api"
-    s = main.make_sample_state(data, 0, "fine_only", CLASSES, config)
-    s["counts"]["model_rounds"] = 12
+    task = sample(data, config, "fine_only", rounds=12)
     payloads = []
-    tools = main.tool_schemas(CLASSES)
+    schemas = main.tool_schemas(CLASSES, mode="fine_only")
 
     def fake(store, c, prefix, key, step, generation, payload):
         payloads.append(payload)
         query = step == 13 or (remote and generation == 0)
-        args = (
-            search("F:0")
-            if query
-            else {"prediction": "a", "reason": "existing evidence", "evidence_ids": ["F:0"]}
-        )
-        return {
-            "choices": [
-                {
-                    "message": {
-                        "tool_calls": [
-                            {
-                                "id": f"c{step}",
-                                "function": {
-                                    "name": "search_1hop" if query else "submit",
-                                    "arguments": json.dumps(args),
-                                },
-                            }
-                        ]
-                    }
-                }
-            ]
-        }, str(step)
+        args = search("F:0") if query else {"prediction": "a", "reason": "existing evidence"}
+        return native_response([call("search_neighbors" if query else "predict", args, id=f"c{step}")]), str(step)
 
     monkeypatch.setattr(main, "request_model", fake)
-    task = {
-        "status": "running",
-        "state": s,
-        "active": None,
-        "repeat_id": 0,
-        "target_id": 0,
-        "prediction": None,
-    }
     store = Store(tmp_path / "test.sqlite")
-    main.handle_round(store, "t", task, data, config, CLASSES, tools, lambda _: 1)
+    main.handle_round(store, "t", task, data, config, CLASSES, schemas, one_token)
     assert task["status"] == "running" and task["state"]["counts"]["graph_tool_calls"] == 1
-    main.handle_round(store, "t", task, data, config, CLASSES, tools, lambda _: 1)
+    main.handle_round(store, "t", task, data, config, CLASSES, schemas, one_token)
     if remote:
-        assert task["status"] == "running" and task["active"]["generation"] == 1
-        assert store.db.execute("SELECT data FROM failures").fetchone() is not None
-        main.handle_round(store, "t", task, data, config, CLASSES, tools, lambda _: 1)
-        assert [p["tool_choice"] for p in payloads] == ["required"] * 3
-        assert payloads[2]["messages"][:len(payloads[1]["messages"])] == payloads[1]["messages"]
-        assert "按工具协议重新输出" in payloads[2]["messages"][-1]["content"]
-    else:
-        assert [p["tool_choice"] for p in payloads] == ["required"] * 2
-    assert all(p["tools"] == tools for p in payloads)
-    assert payloads[-1]["messages"][: len(payloads[0]["messages"])] == payloads[0]["messages"]
-    assert payloads[-1]["messages"][-4 if remote else -1] == {
-        "role": "user", "content": "请立刻根据已有信息提交"
-    }
+        assert task["active"]["generation"] == 1
+        main.handle_round(store, "t", task, data, config, CLASSES, schemas, one_token)
+        assert payloads[-1]["messages"] == payloads[-2]["messages"] + [{"role": "user", "content": main.RETRY_PROMPT}]
+    assert names(payloads[0]["tools"]) == ["search_neighbors", "predict"]
+    assert all(names(p["tools"]) == ["predict"] for p in payloads[1:])
+    assert all(p["tool_choice"] == "required" for p in payloads)
+    assert payloads[1]["messages"][-1]["role"] == "tool"
+    assert not any(m.get("content") == main.RETRY_PROMPT for m in task["state"]["messages"])
     assert task["submit_trigger"] == "round_limit"
     assert task["status"] == "submitted" and task["state"]["counts"]["graph_tool_calls"] == 1
 
@@ -707,60 +664,72 @@ def test_uncommitted_kill_rolls_back_and_operation_is_idempotent(tmp_path):
 
 def test_invalid_batch_item_returns_normal_feedback_without_repair(data, config, tmp_path, monkeypatch):
     received = []
-    state = main.make_sample_state(data, 0, "multi", CLASSES, config)
-    task = {"status": "running", "mode": "multi", "target_id": 0, "repeat_id": 0, "state": state}
+    task = sample(data, config)
     calls = [
-        call("search_1hop", {"queries": [{"center":"C:0","k":1}, {"center":"F:5","k":1}]}),
-        call("expand_community", {"queries":[{"community":"C:0","k":1}]}, id="call_1", index=1),
+        call("search_neighbors", {"queries": [{"center":"C:0","k":1}, {"center":"F:5","k":1}]}),
+        call("expand_community", {"queries":[{"community":"C:0","k":2}]}, id="call_2", index=1),
     ]
+
     def fake(store, c, prefix, key, step, generation, payload):
         received.append(payload)
-        batch = calls if step == 1 else [call("submit", {
-            "prediction":"a", "reason":"done", "evidence_ids":["F:0","F:999"]
-        })]
-        return {"choices":[{"message":main.assistant_message({}, batch)}]}, "attempt"
+        batch = calls if step == 1 else [call("predict", {"prediction":"a", "reason":"done"}, id="p")]
+        return native_response(batch), "attempt"
+
     monkeypatch.setattr(main,"request_model", fake)
     store = Store(tmp_path / "audit.sqlite")
-    tools = main.tool_schemas(CLASSES, config)
+    schemas = main.tool_schemas(CLASSES, config, mode="multi")
     for _ in range(2):
-        main.handle_round(store, "0:multi:0", task, data, config, CLASSES, tools, lambda _: 1)
+        main.handle_round(store, "0:multi:0", task, data, config, CLASSES, schemas, one_token)
     assert len(received) == 2 and task["status"] == "submitted"
     first = json.loads(store.db.execute("SELECT data FROM events ORDER BY key").fetchone()[0])
     assert first["event_status"] == "tool_partial" and first["generation_index"] == 0
     assert first["new_evidence_count"] == 2 and task["state"]["counts"]["graph_tool_calls"] == 2
-    assert len(first["id_mapping"]) == 1
-    assert task["evidence_ids"] == ["F:0"]
+    assert task["reason"] == "done"
     history = received[1]["messages"]
-    assert history[:2] == received[0]["messages"] and received[0]["tools"] == received[1]["tools"]
+    assert history[:2] == received[0]["messages"]
     assert [x["id"] for x in history[-3]["tool_calls"]] == [x["tool_call_id"] for x in history[-2:]]
-    assert "F:5 -> none | invalid_center: Center must be visible at round start" in history[-2]["content"]
+    assert "Node F:5 has not been seen." in history[-2]["content"]
     assert "spent" in first["results"][0] and "spent" not in history[-2]["content"]
     assert store.task("0:multi:0")["state"]["messages"][:len(history)] == history
 
 
-@pytest.mark.parametrize("first", [
-    {"content":"plain text"},
-    {"tool_calls":"unparseable"},
-    {"tool_calls":[{"id":"sub","function":{"name":"submit","arguments":"{}"}}]},
+@pytest.mark.parametrize("first,code", [
+    ({"content":"plain text"}, "NO_TOOL_CALLS"),
+    ({"tool_calls":"unparseable"}, "NO_TOOL_CALLS"),
+    ({"tool_calls":[{"id":"x","function":{"name":"predict","arguments":"{\"prediction\":"}}]},
+     "INVALID_ARGUMENT"),
+    ({"tool_calls":[{"id":"x","function":{"name":"predict","arguments":"[]"}}]}, "INVALID_ARGUMENT"),
+    ({"tool_calls":[{"id":"x","function":{"name":"predict","arguments":"{}"}}]}, "INVALID_PREDICTION"),
+    ({"tool_calls":[{"id":"x","function":{"name":"undisclosed","arguments":"{}"}}]}, "UNDISCLOSED_TOOL"),
+    (main.assistant_message({}, [call("predict", {"prediction":"a"}, id="a"),
+                                 call("predict", {"prediction":"b"}, id="b")]), "CONFLICTING_PREDICTIONS"),
+    (main.assistant_message({}, [call("search_neighbors", search("F:0"), id="a"),
+                                 call("predict", {"prediction":"a"}, id="a")]), "PROTOCOL_INVALID"),
 ])
-def test_unusable_output_repairs_once_then_stops(data, config, tmp_path, monkeypatch, first):
+def test_unusable_output_repairs_once_then_stops(data, config, tmp_path, monkeypatch, first, code):
+    import httpx
+
     received = []
-    def fake(store, c, prefix, key, step, generation, payload):
-        received.append(payload)
-        return {"choices":[{"message":first}]}, f"attempt-{generation}"
-    monkeypatch.setattr(main,"request_model", fake)
+    def fake(url, **kwargs):
+        received.append(kwargs["json"])
+        return httpx.Response(200, json={"choices":[{"message":first}],
+                                         "usage":{"prompt_tokens":13,"completion_tokens":2}})
+    monkeypatch.setattr(httpx, "post", fake)
+    config.update(AGENT_LLM_BASE_URL="http://localhost/v1", AGENT_MAX_HTTP_ATTEMPTS="1")
     store = Store(tmp_path / "audit.sqlite")
-    task = {"status":"running", "mode":"multi", "target_id":0, "repeat_id":0,
-            "state":main.make_sample_state(data, 0, "multi", CLASSES, config)}
-    tools = main.tool_schemas(CLASSES, config)
+    task = sample(data, config)
+    tools = main.tool_schemas(CLASSES, config, mode="multi")
     for _ in range(2):
-        main.handle_round(store, "0:multi:0", task, data, config, CLASSES, tools, lambda _: 1)
-    assert len(received) == 2 and task["status"] == "protocol_failure"
+        main.handle_round(store, "0:multi:0", task, data, config, CLASSES, tools, one_token)
+    assert len(received) == 2 and task["status"] == "protocol_failure" and task["failure_code"] == code
     assert task["state"]["counts"]["model_rounds"] == 1
-    assert task["state"]["counts"]["graph_tool_calls"] == 0
-    assert received[1]["messages"][:2] == received[0]["messages"]
-    assert received[1]["messages"][-1]["content"].startswith("请按工具协议")
+    assert task["state"]["counts"]["graph_tool_calls"] == 0 and not task["state"]["neighbor_sent"]
+    assert received[1]["messages"] == received[0]["messages"] + [{"role":"user","content":main.RETRY_PROMPT}]
+    assert task["state"]["messages"] == received[0]["messages"]
     assert received[1]["tools"] == received[0]["tools"]
+    assert [r[0] for r in store.db.execute("SELECT rejected FROM requests ORDER BY generation")] == [1, 1]
+    usage = usage_for(store.db, "0:multi:0")
+    assert usage["attempts"] == 2 and usage["known_rejected_total_tokens"] == 30
 
 
 def test_evaluation_import_never_initializes_torch():
@@ -973,51 +942,47 @@ def test_deepseek_relay_tool_round_trip(remote_config, tmp_path, monkeypatch):
 
     public, _ = remote_config
     config = load_env(public, model_stage="AGENT")
-    tool_schemas = main.tool_schemas(CLASSES, config)
-    counter = main.TokenCounter(config, tool_schemas)
+    config["_cache_namespaces"] = {mode: f"fake_{mode}" for mode in sorted(main.MODES)}
+    config["_probe_namespace"] = "fake_probe"
+    schemas = {mode: main.tool_schemas(CLASSES, config, mode=mode) for mode in main.MODES}
+    counter = main.TokenCounter(config)
     store = Store(tmp_path / "probe.sqlite")
-    payloads = []
-
-    def reject_models_lookup(*args, **kwargs):
-        pytest.fail("API mode should probe completions rather than require /models")
+    histories = {}
 
     def post(url, **kwargs):
         payload = kwargs["json"]
-        payloads.append(payload)
         assert url.endswith("/chat/completions")
         assert "parallel_tool_calls" not in payload and "seed" not in payload
-        assert payload["thinking"] == {"type": "disabled"}
-        assert "reasoning_effort" not in payload
-        assert payload["temperature"] == 0
+        assert payload["thinking"] == {"type": "disabled"} and payload["temperature"] == 0
         assert payload["tool_choice"] == "required"
-        step = len(payloads)
-        if step > 1:
-            history = payload["messages"]
-            assert history[:len(payloads[-2]["messages"])] == payloads[-2]["messages"]
+        namespace = payload["user_id"]
+        assert namespace.startswith("fake_probe_") and namespace not in config["_cache_namespaces"].values()
+        mode = namespace.removeprefix("fake_probe_")
+        history = payload["messages"]
+        instruction = history[-1]["content"]
+        name = instruction.split()[1]
+        args = json.loads(instruction.split("arguments: ", 1)[1])
+        previous = histories.setdefault(mode, [])
+        if previous:
+            assert history[:len(previous[-1])] == previous[-1]
             assert [msg["role"] for msg in history[-3:]] == ["assistant", "tool", "user"]
-            assert history[-2]["tool_call_id"] == f"call_{step - 1}"
-            assert isinstance(history[-2]["content"], str)
+            assert history[-2]["tool_call_id"] == f"call_{len(previous)}"
             assert history[-3]["content"] == "synthetic ordinary text"
-            assert payload["tools"] == payloads[0]["tools"]
-        if step == 1:
-            name = "search_1hop"
-            args = {"queries": [{"center": "C:0", "k": 1}, {"center": "F:1", "k": 1}]}
-        elif step == 2:
-            name = "expand_community"
-            args = {"queries": [{"community": "C:0", "k": 1}, {"community": "C:1", "k": 1}]}
-        else:
-            name = "submit"
-            args = {"prediction": "a"}
-        message = main.assistant_message(
-            {"content": "synthetic ordinary text"}, [call(name, args, id=f"call_{step}")]
-        )
-        return httpx.Response(200, json={"choices": [{"message": message}]})
+        previous.append(history)
+        assert payload["tools"] == (main.prediction_only(schemas[mode]) if name == "predict" else schemas[mode])
+        # Missing reason is diagnostic rather than fatal.
+        args.pop("reason")
+        return httpx.Response(200, json=native_response(
+            [call(name, args, id=f"call_{len(previous)}")], content="synthetic ordinary text",
+        ))
 
-    monkeypatch.setattr(httpx, "get", reject_models_lookup)
+    monkeypatch.setattr(httpx, "get", lambda *a, **k: pytest.fail("unexpected /models request"))
     monkeypatch.setattr(httpx, "post", post)
-    main.verify_tool_capability(store, config, CLASSES, tool_schemas, counter)
-    assert len(payloads) == 3
-    assert store.meta("remote_tool_capabilities")["batched_queries_verified"]
+    main.verify_tool_capability(store, config, CLASSES, schemas, counter)
+    assert sorted(map(len, histories.values())) == [2, 2, 3]
+    capabilities = store.meta("remote_tool_capabilities")
+    assert capabilities["batched_queries_verified"] and capabilities["predict_only_verified"]
+    assert capabilities["reasons"]["missing"] == 7
 
 
 def test_low_thinking_rejects_unsupported_adapter(remote_config):
@@ -1192,19 +1157,19 @@ def test_api_scheduler_concurrent_samples_preserve_tool_order_and_resume(
         assert request.url.path == "/v1/chat/completions"
         assert request.headers["authorization"] == "Bearer fixture"
         history = json.loads(request.content)["messages"]
-        target = int(re.search(r"^Target F:(\d+)", history[1]["content"]).group(1))
+        target = int(re.search(r"^Target node F:(\d+)", history[1]["content"]).group(1))
         if len(history) == 2:
             rendezvous.wait()
-            name = "search_1hop"
+            name = "search_neighbors"
             args = search(f"F:{target}")
             call_id = f"lookup_{target}"
         else:
             assert (
-                history[-2]["role"] == "tool" and history[-2]["tool_call_id"] == f"lookup_{target}"
+                history[-1]["role"] == "tool" and history[-1]["tool_call_id"] == f"lookup_{target}"
             )
-            assert history[-3]["tool_calls"][0]["id"] == f"lookup_{target}"
-            name = "submit"
-            args = {"prediction": "a", "reason": "done", "evidence_ids": [f"F:{target}"]}
+            assert history[-2]["tool_calls"][0]["id"] == f"lookup_{target}"
+            name = "predict"
+            args = {"prediction": "a", "reason": "done"}
             call_id = f"submit_{target}"
         return httpx.Response(
             200,
@@ -1231,14 +1196,14 @@ def test_api_scheduler_concurrent_samples_preserve_tool_order_and_resume(
         "Client",
         lambda **kwargs: real_client(transport=httpx.MockTransport(mock_relay), **kwargs),
     )
-    tools = main.tool_schemas(CLASSES, config)
+    schemas = {"fine_only": main.tool_schemas(CLASSES, config, mode="fine_only")}
     with api_runtime(config, "AGENT") as runtime:
-        main.run_tasks(store, plan, data, runtime, CLASSES, tools, lambda _: 1)
+        main.run_tasks(store, plan, data, runtime, CLASSES, schemas, one_token)
     assert list(store.task_statuses().values()) == ["submitted", "submitted"]
     assert store.db.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 4
     assert store.db.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 4
     with api_runtime(config, "AGENT") as runtime:
-        main.run_tasks(store, plan, data, runtime, CLASSES, tools, lambda _: 1)
+        main.run_tasks(store, plan, data, runtime, CLASSES, schemas, one_token)
     assert store.db.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 4
 
 
@@ -1291,3 +1256,307 @@ def test_partial_usage_and_old_database_keep_independent_token_counts(tmp_path):
     old = usage_for(store.db, "task")
     assert old["total_tokens"] == 7 and old["complete"]["total_tokens"]
     assert "cost_cny" not in old
+
+
+
+def test_dynamic_tools_hide_exhausted_sources_independently(data, config):
+    state = main.make_sample_state(data, 0, "multi", CLASSES, config)
+    schemas = main.tool_schemas(CLASSES, config, mode="multi")
+    state["community_sent"]["0"] = [0, 1]
+    tools, _ = main.request_tools(data, state, config, schemas)
+    assert names(tools) == ["search_neighbors", "predict"]
+    state["community_sent"].clear()
+    state["neighbor_sent"].update({"fine:0": [1], "coarse:0": [1, 2]})
+    tools, _ = main.request_tools(data, state, config, schemas)
+    assert names(tools) == ["expand_community", "predict"]
+    state["community_sent"]["0"] = [0, 1]
+    tools, _ = main.request_tools(data, state, config, schemas)
+    assert names(tools) == ["predict"]
+
+
+@pytest.mark.parametrize("predict_fits", [True, False])
+def test_capacity_selects_predict_only_or_reports_failure(data, config, tmp_path, monkeypatch, predict_fits):
+    import httpx
+
+    actual = []
+    def counter(messages, tools, *, payload):
+        assert tools == payload["tools"] and messages == payload["messages"]
+        return 1 if predict_fits and names(tools) == ["predict"] else 100000
+
+    def post(url, **kwargs):
+        actual.append(kwargs["json"])
+        return httpx.Response(200, json=native_response([call("predict", {"prediction": "a"})]))
+
+    monkeypatch.setattr(httpx, "post", post)
+    config.update(AGENT_LLM_BASE_URL="http://localhost/v1", AGENT_MAX_HTTP_ATTEMPTS="1")
+    task = sample(data, config, "fine_only")
+    store = Store(tmp_path / "small.sqlite")
+    main.handle_round(store, "t", task, data, config, CLASSES, main.tool_schemas(CLASSES, mode="fine_only"), counter)
+    if predict_fits:
+        assert names(actual[0]["tools"]) == ["predict"]
+        assert len(actual[0]["messages"]) == 2 and task["submit_trigger"] == "context_replan"
+    else:
+        assert not actual and task["status"] == "context_failure"
+
+
+def test_long_valid_history_that_cannot_fit_rolls_back_to_predict_only(data, config, tmp_path, monkeypatch):
+    import httpx
+
+    calls = []
+    def post(url, **kwargs):
+        calls.append(kwargs["json"])
+        decision = (
+            call("search_neighbors", {"reason": "full reason " * 1000, **search("F:0")})
+            if len(calls) == 1 else call("predict", {"prediction": "a", "reason": "Use the target text."})
+        )
+        return httpx.Response(200, json=native_response([decision]))
+
+    def counter(history, *_args, **_kwargs):
+        return 100000 if any(m["role"] == "assistant" for m in history) else 1
+
+    monkeypatch.setattr(httpx, "post", post)
+    config.update(AGENT_LLM_BASE_URL="http://localhost/v1")
+    task = sample(data, config, "fine_only")
+    original = copy.deepcopy(task["state"])
+    store = Store(tmp_path / "long.sqlite")
+    tools = main.tool_schemas(CLASSES, mode="fine_only")
+    main.handle_round(store, "t", task, data, config, CLASSES, tools, counter)
+    assert task["state"]["messages"] == original["messages"] and task["state"]["counts"]["graph_tool_calls"] == 0
+    assert task["state"]["force_submit_next"]
+    main.handle_round(store, "t", task, data, config, CLASSES, tools, counter)
+    assert names(calls[1]["tools"]) == ["predict"] and calls[1]["messages"] == original["messages"]
+    assert task["status"] == "submitted"
+    assert "full reason " * 1000 in store.db.execute(
+        "SELECT response FROM requests WHERE step=1"
+    ).fetchone()[0]
+
+
+def test_saved_round_survives_failed_transaction_and_resumes_without_duplicate_cost(data, config, tmp_path, monkeypatch):
+    import httpx
+
+    called = []
+    raw_args = '{ "reason" : "  exact  ", "queries" : [{ "center" : "F:0", "k" : 1 }] }'
+    def post(url, **kwargs):
+        called.append(kwargs["json"])
+        return httpx.Response(200, json=native_response([
+            dict(call("search_neighbors", {}, id="checkpoint"), arguments=raw_args),
+        ]))
+
+    monkeypatch.setattr(httpx, "post", post)
+    config.update(AGENT_LLM_BASE_URL="http://localhost/v1")
+    store = Store(tmp_path / "resume.sqlite")
+    store.pin("agent_protocol", "v4-fixture")
+    task = sample(data, config, "fine_only")
+    schemas = main.tool_schemas(CLASSES, mode="fine_only")
+    saved = store.commit_step
+    def fail_commit(key, task, event, **kwargs):
+        with store.tx() as db:
+            db.execute("INSERT INTO events VALUES (?,?)", ("uncommitted", "{}"))
+            raise InterruptedError("simulated process stop after response persistence")
+
+    monkeypatch.setattr(store, "commit_step", fail_commit)
+    with pytest.raises(InterruptedError):
+        main.handle_round(store, "t", task, data, config, CLASSES, schemas, one_token)
+    monkeypatch.setattr(store, "commit_step", saved)
+    assert store.db.execute("SELECT count(*) FROM events").fetchone()[0] == 0
+    task = store.task("t")
+    assert task["state"]["seen_fine"] == [0] and task["state"]["counts"]["graph_tool_calls"] == 0
+    main.handle_round(store, "t", task, data, config, CLASSES, schemas, one_token)
+    assert len(called) == 1 and usage_for(store.db, "t")["total_tokens"] == 15
+    assert task["state"]["counts"]["graph_tool_calls"] == 1
+    assert task["state"]["messages"][-2]["tool_calls"][0]["function"]["arguments"] == raw_args
+
+
+def test_historical_target_only_is_read_only_and_new_mode_is_rejected(data, config, tmp_path):
+    from evaluate import evaluate
+    from experiment_io import ConfigFailure, digest, write_json
+
+    config.update(_base=str(tmp_path), EXPERIMENT_ROOT=".", EXPERIMENT_ID="legacy", AGENT_MODES="target_only")
+    folder = tmp_path / "legacy"
+    store = Store(folder / "experiment.sqlite")
+    labels = {"classes": CLASSES, "targets": [{"fine_id": 0, "truth": "a"}]}
+    store.pin("config", "old")
+    store.pin("evaluation_input_sha256", digest(labels))
+    store.pin("modes", ["target_only"])
+    store.pin("repeat_ids", [0])
+    store.save_task("0:target_only:0", {"status": "submitted", "mode": "target_only",
+                    "repeat_id": 0, "target_id": 0, "prediction": "a", "evidence_ids": ["F:0"],
+                    "state": {"first_seen_step": {"F:0": 0}}})
+    write_json(folder / "evaluation_inputs.json", labels)
+    write_json(folder / "manifest.json", {"algorithm": "legacy", "config_hash": "old",
+               "evaluation_input_sha256": digest(labels)})
+    seq = store.meta("commit_seq")
+    with pytest.raises(ConfigFailure, match="Invalid Stage 2 modes"):
+        main.run(config)
+    result = evaluate(folder, {})
+    assert result["summary_rows"][0]["end_to_end_accuracy"] == 1
+    assert result["summary_rows"][0]["cites_target_n"] == 1
+    assert store.meta("commit_seq") == seq
+
+
+def test_v40_mocked_http_end_to_end_and_exports(data, config, tmp_path, monkeypatch):
+    import os
+    from collections import Counter
+    from contextlib import closing
+
+    import httpx
+    from evaluate import evaluate
+    from experiment_io import ConfigFailure, digest, ordered_json, read_json, write_json
+
+    data["manifest_hash"] = "fixture-graph-artifact"
+    data["fine_texts"][0] = "Name: Packable Trail Bottle\nDescription: Keeps water cold.\nRemaining budget: literal source text."
+    data["fine_texts"][1] = "Name: Insulated Mug\nDescription: Stainless steel."
+    data["coarse_texts"][0] = "Outdoor drinkware\nLids, flasks and bottles."
+    classes = [{"class_id": "a", "name": "Drinkware"}, {"class_id": "b", "name": "Apparel"}]
+    rows = [
+        {"fine_id": 0, "paper_id": "0", "truth": "a", "split": "train"},
+        {"fine_id": 2, "paper_id": "2", "truth": "b", "split": "train"},
+    ]
+    sources = {"file_sha256": "fixture-labels", "classes_sha256": "fixture-classes"}
+    plan = {"schema_version": 1, "dataset": "toy", "source_graph_sha256": "test",
+            "label_source": sources, "split": "train", "paper_ids": ["0", "2"], "size": 2}
+    write_json(tmp_path / "plan.json", plan)
+    config.update(
+        _base=str(tmp_path), _env=str(tmp_path / "experiment.env"),
+        EXPERIMENT_ROOT="runs", EXPERIMENT_ID="mock_v40", DATASET="toy",
+        AGENT_GRAPH_BUILD_DIR="unused_fixture_graph", AGENT_TARGET_PLAN="plan.json",
+        AGENT_MODES="fine_only,coarse_only,multi", AGENT_REPEAT_IDS="0,1",
+        AGENT_MODEL_MODE="api", AGENT_MODEL_WORKERS="1", AGENT_LLM_MODEL="<mock-backbone>",
+        AGENT_MAX_MODEL_ROUNDS="2", AGENT_MAX_GRAPH_TOOL_CALLS="2",
+        _remote_identity="fixture-deployment",
+        _remote={"stage":"AGENT", "base_url":"https://v40.fixture.invalid/v1", "key":"synthetic-only"},
+    )
+    monkeypatch.setattr(main, "load_search_data", lambda *_: data)
+    monkeypatch.setattr(main, "load_evaluation_labels", lambda *_: (classes, rows, sources))
+    with pytest.raises(ConfigFailure, match="Verified cache isolation"):
+        main.run(config)
+    assert not (tmp_path / "runs").exists()
+    report = {"mechanism": "deepseek_user_id", "deployment_sha256": "fixture-deployment",
+              "provider_evidence": "Synthetic verification fixture, no live backend.",
+              "groups": [
+                  {"a_namespace": f"fake_{i}_a", "b_namespace": f"fake_{i}_b",
+                   "a_first_hit": 0, "a_repeat_hit": 100, "b_first_hit": 0, "b_repeat_hit": 100,
+                   "a_first_miss": 100, "a_repeat_miss": 0, "b_first_miss": 100, "b_repeat_miss": 0}
+                  for i in range(2)
+              ]}
+    config["AGENT_CACHE_ISOLATION_REPORT"] = "cache_fixture.json"
+    write_json(tmp_path / "cache_fixture.json", dict(report, deployment_sha256="wrong"))
+    with pytest.raises(ConfigFailure, match="does not verify"):
+        main.run(config)
+    write_json(tmp_path / "cache_fixture.json", report)
+    captured = []
+    rollback = {}
+
+    def relay(request):
+        payload = json.loads(request.content)
+        captured.append((request.content.decode(), payload))
+        group = payload["user_id"]
+        history = payload["messages"]
+        assert request.url.host == "v40.fixture.invalid"
+        assert all(k not in payload for k in ("truth", "label"))
+        assert payload["thinking"] == {"type": "disabled"} and payload["tool_choice"] == "required"
+        assert all(next(iter(tool["function"]["parameters"]["properties"])) == "reason" for tool in payload["tools"])
+        number = len(captured)
+        if "_probe_" in group:
+            instruction = history[-1]["content"]
+            name = instruction.split()[1]
+            args = json.loads(instruction.split("arguments: ", 1)[1])
+            return httpx.Response(200, json=native_response([call(name, args, id=f"probe_{number}")]))
+        target = 0 if history[1]["content"].startswith("Target node F:0\n") else 2
+        home = data["mapping"][target]
+        if len(history) == 2:
+            reason = "A neighbor may clarify the product category."
+            center = f"C:{home}" if group.endswith(("coarse_only", "multi")) else f"F:{target}"
+            decisions = [call("search_neighbors", {"reason": reason, **search(center)}, id=f"search_{number}")]
+            if group.endswith("multi"):
+                decisions.append(call("expand_community", {
+                    "reason": "A member provides more specific evidence.",
+                    "queries": [{"community": f"C:{home}", "k": 2}],
+                }, id=f"expand_{number}"))
+            return httpx.Response(200, json=native_response(decisions))
+        assert names(payload["tools"]) == ["predict"]
+        if group.endswith("multi") and target == 0 and not rollback:
+            rejected = native_response([call("predict", {"prediction": "a", "reason": "Incomplete output."},
+                                             id="truncated_action")], content="Truncated body")
+            rejected["choices"][0]["finish_reason"] = "length"
+            rollback.update(before=payload, rejected_response=rejected)
+            return httpx.Response(200, json=rejected)
+        if history[-1]["content"] == main.RETRY_PROMPT:
+            assert history == rollback["before"]["messages"] + [{"role": "user", "content": main.RETRY_PROMPT}]
+            rollback["retry_request"] = payload
+        return httpx.Response(200, json=native_response([
+            call("predict", {"reason": "The retrieved category supports this prediction.",
+                             "prediction": "a" if target == 0 else "b"}, id=f"predict_{number}"),
+        ]))
+
+    real_client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(relay), **kw))
+    assert main.run(config) == 0
+    folder = tmp_path / "runs/mock_v40"
+    manifest = read_json(folder / "manifest.json")
+    groups = manifest["mode_namespaces"]
+    first = {}
+    feedback = {}
+    attempts_before_resume = len(captured)
+    assert main.run(config) == 0 and len(captured) == attempts_before_resume
+    assert read_json(folder / "manifest.json")["mode_namespaces"] == groups
+    assert len(set(groups.values())) == 3 and all(
+        group.startswith("v40_") and group.endswith(mode) for mode, group in groups.items()
+    )
+    for wire, payload in captured:
+        group = payload["user_id"]
+        if group in groups.values():
+            mode = next(key for key, value in groups.items() if value == group)
+            if len(payload["messages"]) == 2:
+                first.setdefault(mode, wire)
+            else:
+                feedback.setdefault(mode, [x for x in payload["messages"] if x["role"] == "tool"])
+        else:
+            assert group.startswith(manifest["probe_namespace_prefix"] + "_")
+    assert set(first) == set(feedback) == set(main.MODES)
+    with closing(Store(folder / "experiment.sqlite", initialize=False).db) as db:
+        tasks = [json.loads(r[0]) for r in db.execute("SELECT data FROM tasks")]
+        assert Counter(t["mode"] for t in tasks) == dict.fromkeys(main.MODES, 4)
+        assert all(t["status"] == "submitted" and t["reason"] for t in tasks)
+        assert all(t["state"]["counts"]["model_rounds"] == 2 for t in tasks)
+        assert all(main.RETRY_PROMPT not in json.dumps(t["state"]["messages"]) for t in tasks)
+        assert all("truncated_action" not in json.dumps(t["state"]["messages"]) for t in tasks)
+        assert db.execute("SELECT COUNT(*) FROM requests WHERE rejected=1").fetchone()[0] == 1
+        failure = json.loads(db.execute("SELECT data FROM failures").fetchone()[0])
+        assert failure["code"] == "OUTPUT_TRUNCATED"
+        row = db.execute("SELECT id,payload,response,latency,usage FROM requests WHERE rejected=1").fetchone()
+        assert row["id"] == failure["attempt_id"] and row["latency"] >= 0
+        assert json.loads(row["usage"])["total_tokens"] == 15
+        assert json.loads(row["response"]) == rollback["rejected_response"]
+        rollback["audit"] = failure | {"usage": json.loads(row["usage"]), "latency_seconds": row["latency"]}
+        rollback["committed_state_summary"] = {
+            "search_budget_used": next(t for t in tasks if t["mode"] == "multi" and t["target_id"] == 0
+                                       )["state"]["counts"]["graph_tool_calls"],
+            "rejected_response_in_committed_history": False,
+            "retry_prompt_in_committed_history": False,
+        }
+    result = evaluate(folder, {})
+    assert len(result["paired_rows"]) == 6 and len(result["normalized_rows"]) == 12
+    assert all(r["status"] == "submitted" and r["reason"] for r in result["normalized_rows"])
+    exported = [json.loads(line) for line in (folder / "exports/requests.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(exported) == len(captured)
+    snapshots = {r["payload_ordered_json"] for r in exported}
+    assert all(ordered_json({**json.loads(wire), "model": "<remote>"}) in snapshots for wire in first.values())
+    assert manifest["evaluation_input_sha256"] == digest(read_json(folder / "evaluation_inputs.json"))
+    separate = dict(config, EXPERIMENT_ID="mock_v40_second", AGENT_REPEAT_IDS="0")
+    assert main.run(separate) == 0
+    second = read_json(tmp_path / "runs/mock_v40_second/manifest.json")
+    assert second["probe_namespace_prefix"] != manifest["probe_namespace_prefix"]
+    assert set(second["mode_namespaces"].values()).isdisjoint(groups.values())
+    example_dir = os.environ.get("V40_ACCEPTANCE_OUTPUT")
+    if example_dir:
+        out = Path(example_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        for mode, wire in first.items():
+            (out / f"{mode}_request.json").write_text(
+                json.dumps(json.loads(wire), ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
+            )
+        for name, record in (("normal_tool_feedback", feedback), ("rollback", rollback)):
+            (out / f"{name}.json").write_text(
+                json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
+            )

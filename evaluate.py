@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from collections import Counter
 from contextlib import closing
 import io
 import json
@@ -35,7 +36,7 @@ STATUSES = {
     "submitted",
 }
 METHOD_TERMINAL = {"submitted", "protocol_failure"}
-EVAL_VERSION = 6
+EVAL_VERSION = 7
 
 
 def token_summary(usages):
@@ -123,6 +124,7 @@ def evaluate_rows(results, label_data, options):
     targets = options["planned_targets"]
     modes = options["modes"]
     repeats = options["repeat_ids"]
+    v40 = options.get("algorithm") == "multigrain-agent-v4.0"
     if any(len(x) != len(set(x)) or not x for x in (targets, modes, repeats)):
         raise ValueError("Nonempty unique plan fields required")
     classes = [x["class_id"] for x in label_data["classes"]]
@@ -190,6 +192,7 @@ def evaluate_rows(results, label_data, options):
             rows = [lookup[repeat, mode, t] for t in targets]
             scored = metrics([lookup[repeat, mode, t] for t in common], truth, classes)
             planned_scores = metrics(rows, truth, classes)
+            success_scores = metrics([r for r in rows if r["status"] == "submitted"], truth, classes)
             summary.append(
                 {
                     "repeat_id": repeat,
@@ -203,6 +206,11 @@ def evaluate_rows(results, label_data, options):
                     )
                     / len(targets),
                     "end_to_end_macro_f1": planned_scores["macro_f1"],
+                    "submitted_accuracy": success_scores["accuracy"],
+                    "submitted_macro_f1": success_scores["macro_f1"],
+                    "failed_n": sum(r["status"] in {
+                        "protocol_failure", "context_failure", "config_failure", "data_failure",
+                    } for r in rows),
                     "failure_rate": sum(
                         r["status"] in {"protocol_failure", "context_failure", "config_failure", "data_failure"}
                         for r in rows
@@ -239,6 +247,9 @@ def evaluate_rows(results, label_data, options):
                 "tool_ok_rounds", "tool_partial_rounds", "tool_failed_rounds", "rounds_with_new_evidence",
                 "model_rounds", "api_attempts", "api_retries", "repair_attempts", "logical_queries",
                 "tool_calls", "invalid_queries", "empty_queries", "skipped_queries", "sample_recoveries",
+                "returned_relations", "seen_relations", "duplicate_queries", "new_fine_nodes",
+                "new_coarse_nodes", "retrieved_chars", "granularity_switches", "rolled_back_generations",
+                "reason_anomalies", "reason_order_measured", "reason_first",
             ):
                 values = [r["counts"][field] for r in rows if field in r.get("counts", {})]
                 summary[-1][field] = sum(values) if values else None
@@ -246,17 +257,23 @@ def evaluate_rows(results, label_data, options):
             summary[-1]["sample_elapsed_seconds_sum"] = sum(elapsed) if elapsed else None
             summary[-1]["sample_elapsed_measured_n"] = len(elapsed)
             submitted = [r for r in rows if r["status"] == "submitted"]
-            citations = [r["citations"] for r in submitted if "citations" in r]
-            summary[-1]["citation_measured_n"] = len(citations)
-            for field in ("target", "initial_community", "retrieved"):
-                summary[-1]["cites_" + field + "_n"] = sum(c[field] for c in citations)
+            if not v40:
+                citations = [r["citations"] for r in submitted if "citations" in r]
+                summary[-1]["citation_measured_n"] = len(citations)
+                for field in ("target", "initial_community", "retrieved"):
+                    summary[-1]["cites_" + field + "_n"] = sum(c[field] for c in citations)
             triggers = [r["submit_trigger"] for r in submitted if "submit_trigger" in r]
             summary[-1]["submit_trigger_measured_n"] = len(triggers)
-            for trigger in (
-                "model", "target_only", "context_replan", "round_limit", "graph_budget",
-                "no_available_query",
-            ):
+            trigger_names = ("model", "context_replan", "round_limit", "graph_budget", "no_available_query")
+            if "target_only" in modes:
+                trigger_names += ("target_only",)
+            for trigger in trigger_names:
                 summary[-1]["submit_trigger_" + trigger + "_n"] = triggers.count(trigger)
+            if v40:
+                first = Counter(r["first_action"] for r in rows if r.get("first_action"))
+                summary[-1]["first_actions"] = json.dumps(first, sort_keys=True)
+                summary[-1]["direct_predictions"] = first["predict"]
+                summary[-1]["forced_predictions"] = sum(trigger != "model" for trigger in triggers)
             failed_predecessors = [
                 r["submit_after_failed_tool_round"] for r in submitted
                 if "submit_after_failed_tool_round" in r
@@ -302,25 +319,43 @@ def evaluate_rows(results, label_data, options):
                             for r in checkpoints
                         ),
                     )
-        if {"multi", "fine_only"} <= set(modes):
+        candidate_pairs = (
+            (("multi", "fine_only"), ("multi", "coarse_only"), ("fine_only", "coarse_only"))
+            if v40 else (("multi", "fine_only"),)
+        )
+        for left, right in candidate_pairs:
+            if not {left, right} <= set(modes):
+                continue
             pair_targets = [
                 t
                 for t in targets
                 if all(
                     lookup[repeat, m, t]["status"] in METHOD_TERMINAL
-                    for m in ("multi", "fine_only")
+                    for m in (left, right)
                 )
             ]
             pair = {
                 "repeat_id": repeat,
-                "left": "multi",
-                "right": "fine_only",
+                "left": left,
+                "right": right,
                 "method_common_n": len(pair_targets),
             }
-            for mode in ("multi", "fine_only"):
+            for mode in (left, right):
                 pair[mode + "_accuracy"] = metrics(
                     [lookup[repeat, mode, t] for t in pair_targets], truth, classes
                 )["accuracy"]
+            if v40:
+                joint = [t for t in targets if all(
+                    lookup[repeat, mode, t]["status"] == "submitted" for mode in (left, right)
+                )]
+                pair["joint_submitted_n"] = len(joint)
+                for label, mode in (("left", left), ("right", right)):
+                    planned = metrics([lookup[repeat, mode, t] for t in targets], truth, classes)
+                    both = metrics([lookup[repeat, mode, t] for t in joint], truth, classes)
+                    pair[label + "_planned_accuracy"] = planned["accuracy"]
+                    pair[label + "_planned_macro_f1"] = planned["macro_f1"]
+                    pair[label + "_joint_accuracy"] = both["accuracy"]
+                    pair[label + "_joint_macro_f1"] = both["macro_f1"]
             for field in TOKEN_FIELDS:
                 matched = [
                     t
@@ -332,12 +367,12 @@ def evaluate_rows(results, label_data, options):
                         .get("complete", {})
                         .get(field, False)
                         and lookup[repeat, m, t]["usage"].get(field) is not None
-                        for m in ("multi", "fine_only")
+                        for m in (left, right)
                     )
                 ]
                 differences = [
-                    lookup[repeat, "multi", t]["usage"][field]
-                    - lookup[repeat, "fine_only", t]["usage"][field]
+                    lookup[repeat, left, t]["usage"][field]
+                    - lookup[repeat, right, t]["usage"][field]
                     for t in matched
                 ]
                 pair[field + "_paired_n"] = len(matched)
@@ -413,7 +448,8 @@ def evaluate(folder, options):
                     ):
                         raise ValueError(f"Task key/status mismatch for {key}")
                     records.append(result_for_task(db, key, task, include_trace=False))
-    chosen = {"planned_targets": targets, "modes": modes, "repeat_ids": repeats}
+    chosen = {"planned_targets": targets, "modes": modes, "repeat_ids": repeats,
+              "algorithm": manifest.get("algorithm")}
     result = evaluate_rows(records, labels, chosen)
     selection = digest(chosen)[:16]
     snapshot = digest(
@@ -438,6 +474,7 @@ def evaluate(folder, options):
             commit_seq=meta["commit_seq"],
             evaluation_input_sha256=labels_hash,
             evaluation_version=EVAL_VERSION,
+            inference_wall_seconds=manifest.get("inference_wall_seconds"),
         ),
     )
     print("EVALUATION", output)

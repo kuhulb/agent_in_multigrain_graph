@@ -18,7 +18,7 @@ import uuid
 
 VERSION = 3
 ALGORITHM = "multigrain-v3.1"
-AGENT_ALGORITHM = "multigrain-agent-v3.9-required"
+AGENT_ALGORITHM = "multigrain-agent-v4.0"
 TOKEN_FIELDS = (
     "input_tokens",
     "output_tokens",
@@ -54,6 +54,21 @@ def dumps(value):
     return json.dumps(
         value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
     )
+
+
+def ordered_json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def reason_issue(args):
+    if "reason" not in args:
+        return "missing"
+    reason = args["reason"]
+    if not isinstance(reason, str):
+        return "type"
+    if not reason.strip():
+        return "empty"
+    return "long" if len(reason) > 1000 else None
 
 
 def digest(value):
@@ -456,9 +471,10 @@ class Store:
         return json.loads(row[0]) if row else None
 
     def save_task(self, key, value):
+        serialize = ordered_json if self.meta("agent_protocol") is not None else dumps
         with self.tx() as db:
             db.execute(
-                "INSERT OR REPLACE INTO tasks VALUES(?,?,?)", (key, value["status"], dumps(value))
+                "INSERT OR REPLACE INTO tasks VALUES(?,?,?)", (key, value["status"], serialize(value))
             )
 
     def task_statuses(self):
@@ -480,14 +496,22 @@ class Store:
             db.execute("INSERT INTO failures VALUES(?,?)", (key, dumps(data)))
         return key
 
-    def commit_step(self, key, task, event):
-        operation = f"{key}:{event['step_id']}"
+    def commit_step(self, key, task, event, *, rejection=None):
+        serialize = ordered_json if self.meta("agent_protocol") is not None else dumps
         with self.tx() as db:
-            if db.execute("SELECT 1 FROM events WHERE key=?", (operation,)).fetchone():
-                return False
-            db.execute("INSERT INTO events VALUES(?,?)", (operation, dumps(event)))
+            if event is not None:
+                operation = f"{key}:{event['step_id']}"
+                if db.execute("SELECT 1 FROM events WHERE key=?", (operation,)).fetchone():
+                    return False
+                db.execute("INSERT INTO events VALUES(?,?)", (operation, dumps(event)))
+            if rejection is not None:
+                request_id, failure = rejection
+                db.execute("UPDATE requests SET rejected=1 WHERE id=?", (request_id,))
+                failure_id = uuid.uuid4().hex
+                failure = redact(dict(failure, failure_id=failure_id, time=time.time()))
+                db.execute("INSERT INTO failures VALUES(?,?)", (failure_id, dumps(failure)))
             db.execute(
-                "INSERT OR REPLACE INTO tasks VALUES(?,?,?)", (key, task["status"], dumps(task))
+                "INSERT OR REPLACE INTO tasks VALUES(?,?,?)", (key, task["status"], serialize(task))
             )
         return True
 
@@ -512,12 +536,15 @@ class Store:
 
     def export(self, folder):
         folder = Path(folder)
+        ordered_requests = self.meta("agent_protocol") is not None
 
         def request_rows():
             for row in self.db.execute("SELECT * FROM requests ORDER BY rowid"):
                 entry = dict(row)
                 for key in ("payload", "response", "usage"):
                     entry[key] = json.loads(entry[key]) if entry[key] else None
+                if ordered_requests and entry["payload"] is not None:
+                    entry["payload_ordered_json"] = row["payload"]
                 if "transport_index" in entry:
                     entry["request_type"] = (
                         "transport_retry" if entry["transport_index"]
@@ -559,6 +586,7 @@ def result_for_task(db, key, task, include_trace=True):
     counts = dict(state.get("counts", {}))
     rows = db.execute(
         """SELECT step,generation,rejected,latency,
+                  json_extract(response,'$.choices[0].message.tool_calls') AS native_calls,
                   json_array_length(response,'$.choices[0].message.tool_calls') AS tool_calls
            FROM requests WHERE owner=? AND status <> 'prepared'""", (key,)
     ).fetchall()
@@ -586,6 +614,23 @@ def result_for_task(db, key, task, include_trace=True):
         )
         latencies = [r["latency"] for r in rows if r["latency"] is not None]
         result["reported_request_latency_seconds"] = sum(latencies) if latencies else None
+    if "returned_relations" in counts:
+        counts.update(reason_anomalies=0, reason_order_measured=0, reason_first=0)
+        for row in rows:
+            calls = json.loads(row["native_calls"]) if row["tool_calls"] else []
+            for call in calls:
+                function = call.get("function") if isinstance(call, dict) else None
+                args = function.get("arguments") if isinstance(function, dict) else None
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except (ValueError, RecursionError):
+                        continue
+                if isinstance(args, dict):
+                    counts["reason_order_measured"] += 1
+                    counts["reason_first"] += next(iter(args), None) == "reason"
+                    counts["reason_anomalies"] += reason_issue(args) is not None
+        result["first_action"] = state.get("first_action")
     result["counts"] = counts
     if task["status"] == "submitted" and "evidence_ids" in task and "first_seen_step" in state:
         refs = task["evidence_ids"]
@@ -979,12 +1024,14 @@ def request_model(store, c, prefix, owner, step, generation, payload):
     base, headers = model_connection(c, prefix)
     remote = bool(headers)
     safe_payload = redact({**payload, "model": "<remote>"} if remote else payload)
+    ordered = prefix == "AGENT" and store.meta("agent_protocol") is not None
+    serialized = ordered_json(safe_payload) if ordered else dumps(safe_payload)
     saved = store.db.execute(
         "SELECT * FROM requests WHERE owner=? AND step=? AND generation=? AND status='response_saved' AND rejected=0 ORDER BY rowid DESC LIMIT 1",
         (owner, step, generation),
     ).fetchone()
     if saved:
-        if json.loads(saved["payload"]) != safe_payload:
+        if (saved["payload"] != serialized if ordered else json.loads(saved["payload"]) != safe_payload):
             raise ValueError("Saved request identity changed")
         raw = json.loads(saved["response"])
         check_thinking_response(c, prefix, raw)
@@ -1002,7 +1049,7 @@ def request_model(store, c, prefix, owner, step, generation, payload):
             limiter.acquire(reserve)
         aid = uuid.uuid4().hex
         with store.tx() as db:
-            fields = (aid, owner, step, generation, "prepared", dumps(safe_payload))
+            fields = (aid, owner, step, generation, "prepared", serialized)
             if store.request_metadata:
                 db.execute(
                     """INSERT INTO requests(id,owner,step,generation,status,payload,recovery_index,
@@ -1075,7 +1122,12 @@ def request_model(store, c, prefix, owner, step, generation, payload):
                     ):
                         raise ContextFailure("Provider rejected the request size")
                 raise ConfigFailure(f"Chat Completions HTTP {response.status_code}{detail}")
-            raw = response.json()
+            try:
+                raw = response.json()
+            except ValueError:
+                if not ordered:
+                    raise
+                raw = {"malformed_response_body": response.text}
             if remote and isinstance(raw, dict):
                 if "model" in raw:
                     raw["model"] = "<remote>"
@@ -1085,7 +1137,7 @@ def request_model(store, c, prefix, owner, step, generation, payload):
             with store.tx() as db:
                 db.execute(
                     "UPDATE requests SET status='response_saved',response=?,usage=?,latency=? WHERE id=?",
-                    (dumps(raw), dumps(usage), time.monotonic() - started, aid),
+                    (ordered_json(raw) if ordered else dumps(raw), dumps(usage), time.monotonic() - started, aid),
                 )
             if usage["issues"]:
                 store.failure(
@@ -1138,11 +1190,15 @@ def check_thinking_response(c, prefix, raw):
         return
     if not isinstance(raw, dict):
         return
-    choices = raw.get("choices") or []
-    reasoning = any((ch.get("message") or {}).get("reasoning_content") for ch in choices)
-    reasoning_tokens = ((raw.get("usage") or {}).get("completion_tokens_details") or {}).get(
-        "reasoning_tokens"
-    ) or 0
+    choices = raw.get("choices")
+    reasoning = isinstance(choices, list) and any(
+        isinstance(choice, dict) and isinstance(choice.get("message"), dict)
+        and choice["message"].get("reasoning_content")
+        for choice in choices
+    )
+    usage = raw.get("usage")
+    details = usage.get("completion_tokens_details") if isinstance(usage, dict) else None
+    reasoning_tokens = details.get("reasoning_tokens") if isinstance(details, dict) else None
     if reasoning or reasoning_tokens:
         raise ConfigFailure(
             "Relay returned reasoning while thinking is disabled; check the private model and control setting"

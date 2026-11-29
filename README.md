@@ -4,14 +4,13 @@
 
 ## 实验思路
 
-- 离线构建社区粗图、社区摘要和 BGE-M3 嵌入索引。
-- 在线使用原生 function calling。`search_1hop` 接收 `queries` 数组，每项传 `center` 和 `k`。`C:` 或 `F:` 决定查询所在层。`expand_community` 同样接收 `queries`，每项传 `community` 和 `k`。`submit` 提交预测类别、证据引用和简短理由。
-- 每个子查询的 `k` 是候选总数上限，优先未见候选。同一操作的同一中心每轮只执行一次，中心须在轮开始前已见。按请求顺序执行，各项单独返回状态。模型通过 `neighbors` 或 `members` 查看每个来源返回的有序引用及 `remaining`。`evidence` 按引用保存首次交付的完整正文和结构，`sim` 保留三位小数。相似度以原始目标论文为基准，初始社区也附相似度。
-- 每个样本维护追加式多轮对话。工具定义保持固定，类别只在最终提交时填写。
-- 对比 `target_only`、`fine_only`、`coarse_only` 和 `multi`，使用同一份固定节点清单。
-- SQLite 保存请求、失败记录、轨迹和运行进度，支持失败重试与同实验 ID 断点续跑。评估统计准确率、Macro-F1、Token 用量及缓存命中。
+V4.0 Stage 2 比较 `fine_only`、`coarse_only` 和 `multi`。各组使用同一份固定节点清单、原有 Stage 1 图产物和类别映射，各自维护独立对话及检索状态。
 
-`multi` 和 `coarse_only` 共享目标论文正文、目标节点度数和所属社区摘要。`coarse_only` 只能访问粗图邻接，`fine_only` 只看到细图证据和结构。`target_only` 只使用目标正文。粗图关系的 `weight` 是构图阶段归并的跨社区边数，原图邻接沿用单位权重。
+- `fine_only` 的初始输入包含目标文本及原图度数，`coarse_only` 包含目标文本及所属超节点证据，`multi` 同时接收两类初始证据。
+- 模型通过 `search_neighbors` 查询一跳邻居，通过 `expand_community` 展开社区，通过 `predict` 提交类别。模型只接收当轮可用的工具。每次调用包含理由，理由异常只计入日志。
+- 邻居与成员按未舍入的余弦相似度排序，分数相同按节点 ID 排序。按来源续取，已见节点占用 `k` 但只显示引用。容量不足时，每个来源只交付排名前缀。
+- 工具反馈按查询来源分组，正文原样逐行缩进。Stage 2 仍读取项目现有的论文式构图产物，其他数据集须先生成兼容的产物。
+- SQLite 保存原始脱敏响应、按原顺序序列化的请求、有效工具轨迹和失败记录。致命协议错误回滚到最近有效状态，并给出一次临时重试提示。评估可只读打开旧版实验数据库。
 
 ## 文件与运行
 
@@ -33,13 +32,29 @@ python evaluate.py --env experiment.env
 
 配置从 `experiment.env.example`、`models.env.example` 和 `remote_api.env.example` 准备。实验参数与模型配置分开，两阶段各自支持本地模型或外部 API。远端模型名、地址和密钥放在 `private/remote_api.env`。Python 主环境使用 3.11，环境依赖见锁文件。
 
-`AGENT_MAX_GRAPH_TOOL_CALLS` 是统一逻辑查询预算，一个原生调用包含三个实际执行的子查询就扣三次。首次执行的空邻域查询也扣一次。`AGENT_MAX_SEARCH_CALLS_PER_ROUND` 限制该轮所有原生图工具调用的子查询总数，超限和超预算项按顺序返回跳过状态。`AGENT_MAX_MODEL_ROUNDS` 包含预留的最终提交轮。最终轮保留完整工具定义并追加简短提交指令。
+`AGENT_MAX_GRAPH_TOOL_CALLS` 按实际执行的逻辑子查询扣减。`AGENT_MAX_SEARCH_CALLS_PER_ROUND` 合并限制当轮所有原生工具调用的子查询总数。`AGENT_MAX_MODEL_ROUNDS` 包含预留的最终预测轮。最终轮、预算耗尽、无可检索候选或上下文需要收缩时只披露 `predict`。
 
-本地和 API 能力检查均用单个原生调用验证批量参数和工具结果回传。可复用的对话前缀和固定工具列表有利于缓存命中，实际命中以服务商报告为准。网络重试复用同一请求。非法子查询、模式冲突、重复和容量限制使用正常工具反馈。普通文本、无法配对的响应或无法接受的提交可以修复一次。合法分类提交中的不可见引用会过滤并记录。
+### V4.0 缓存隔离
 
-v3.6 需要新实验 ID。`remaining` 是批次实际交付后该来源仍可返回的候选数，`budget` 是剩余逻辑查询次数，`submit_only` 提示下一轮只提交。逐来源异常附状态，无法按来源分组的错误附从零开始的子查询索引。模型工具消息使用紧凑 JSON 做容量检查，SQLite 轨迹仍保留 `by_source`、未舍入相似度、状态增量及开销，实际发送的 JSON 可在请求历史中重建。
+正式运行前，在公开实验配置设置 `AGENT_CACHE_ISOLATION_REPORT`，指向同一部署的实测报告。当前实现使用 DeepSeek 顶层 `user_id`。每个新实验生成一个持久化随机命名空间，各模式固定使用其子命名空间。启动能力检查另用 probe 命名空间。服务端可能按 `user_id` 调度和限速。
 
-原生调用数 `tool_calls` 来自模型响应，实际执行的子查询数 `logical_queries` 对应原 `graph_tool_calls`。`api_attempts` 统计实际发送次数，`api_retries` 统计同轮同生成序号的额外发送，`repair_attempts` 统计实际发出的协议修复生成，`sample_recoveries` 统计同一样本额外启动的恢复轮次。耗时统计已落盘的样本执行时间，进程中断前未落盘的片段没有可靠耗时。初始证据和检索新增证据分别统计。缺失的 usage 或缓存字段保持未知，离线构图用量和能力探测用量单列。旧实验仍可独立评估。
+报告 JSON 需要以下字段：
+
+- `mechanism` 为 `deepseek_user_id`。
+- `deployment_sha256` 为该部署在同一模型配置下的脱敏 fingerprint。未更换部署时，可从既有 manifest 的 `deployment.profile_sha256` 取得。
+- `provider_evidence` 记录实际部署支持及隔离保证的依据。
+- `groups` 记录至少两组验证。每组使用从未用过的 `a_namespace` 和 `b_namespace`，在同一长前缀上依次执行 A 首次、A 重复、B 首次、B 重复。记录 `a_first`、`a_repeat`、`b_first`、`b_repeat` 各自的 `_hit` 和 `_miss` Token。两次首次请求的缓存命中数为零且 miss 为正，各自的重复请求至少有一次可确认的缓存命中。保留原始测量和服务端证据。
+
+其他端点或本地部署需要先确认其独立缓存机制。缺少可验证报告时，V4.0 入口在发送请求前退出。离线模拟用于检查请求形状和客户端命名空间逻辑。
+
+继续使用已有的目标清单并指定新实验 ID。以下命令适用于完成后端验证且获准启动的实验。
+
+```bash
+python main.py --env experiment.env --target-plan data/cora/eval_plans/cora_train100_seed234.json --experiment-id cora_train100_v40
+python evaluate.py --env experiment.env --experiment-dir experiments/cora_train100_v40
+```
+
+导出样本预测、理由、工具调用与失败尝试，并汇报各模式准确率、Macro-F1、同节点配对指标、缓存 Token、逻辑查询数及耗时。服务端未提供的用量留空。理由异常统计将超过 1,000 字符的理由标记为长理由，日志保留全文。运行墙钟记录各次进入正式任务调度后的累计时间，API 尝试及 probe 用量另有记录。
 
 当前构图阶段依赖另行提供的 Python 3.10 粗化模块，接口说明见 `vendor/README.md`。准备完成的粗图可以直接用于在线推理。
 
