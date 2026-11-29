@@ -29,6 +29,7 @@ from experiment_io import (
     Store,
     api_runtime,
     bounded_jobs,
+    boolean,
     config_path,
     csv_values,
     digest,
@@ -1378,10 +1379,29 @@ def run_tasks(store, plan, data, c, classes, schemas, counter):
 
 
 def cache_isolation(c):
-    """Require backend evidence before any Stage 2 sample or probe can be sent."""
+    """Verify isolation or record the explicit opt-in to a shared-cache experiment."""
     if c.get("AGENT_MODEL_MODE") != "api" or not c.get("_remote_identity"):
         raise ConfigFailure("No verified cache isolation backend for this Stage 2 deployment.")
+    allow_shared = boolean(c, "AGENT_ALLOW_SHARED_CACHE", False)
+
+    def shared(report=None):
+        if not allow_shared:
+            raise ConfigFailure("The cache isolation report does not verify this deployment.")
+        status = {
+            "mechanism": "shared_cache",
+            "requested_namespace_field": "user_id",
+            "strict_isolation_verified": False,
+            "exploratory": True,
+            "cross_mode_cache_and_latency_may_be_affected": True,
+        }
+        if isinstance(report, dict) and report.get("deployment_sha256") == c["_remote_identity"]:
+            status["unverified_report_sha256"] = digest(report)
+            status["report_status"] = "failed" if report.get("status") == "failed" else "unverified"
+        return status
+
     if not c.get("AGENT_CACHE_ISOLATION_REPORT"):
+        if allow_shared:
+            return shared()
         raise ConfigFailure("Verified cache isolation is required. Set AGENT_CACHE_ISOLATION_REPORT.")
     path = config_path(c, "AGENT_CACHE_ISOLATION_REPORT").resolve()
     if any(part.lower() == "private" for part in path.parts) or path.suffix.lower() != ".json":
@@ -1389,11 +1409,14 @@ def cache_isolation(c):
     try:
         report = read_json(path)
     except (OSError, ValueError) as error:
+        if allow_shared:
+            return shared()
         raise ConfigFailure("The public cache isolation report could not be read.") from error
     groups = report.get("groups", []) if isinstance(report, dict) else []
     valid = (
         isinstance(report, dict) and report.get("mechanism") == "deepseek_user_id"
         and report.get("deployment_sha256") == c["_remote_identity"]
+        and report.get("status") != "failed" and report.get("valid_for_formal_run") is not False
         and isinstance(report.get("provider_evidence"), str) and bool(report["provider_evidence"].strip())
         and isinstance(groups, list) and len(groups) >= 2
     )
@@ -1418,7 +1441,7 @@ def cache_isolation(c):
             break
         namespaces.update(pair)
     if not valid:
-        raise ConfigFailure("The cache isolation report does not verify this deployment.")
+        return shared(report)
     return {"mechanism": "deepseek_user_id", "verification_sha256": digest(report)}
 
 
@@ -1448,6 +1471,11 @@ def run(c):
     if not repeats:
         raise ConfigFailure("At least one repeat is required.")
     isolation = cache_isolation(c)
+    if isolation["mechanism"] == "shared_cache":
+        print(
+            "WARNING: exploratory shared-cache run. Cross-mode cache reuse may affect token costs and latency.",
+            flush=True,
+        )
     folder = config_path(c, "EXPERIMENT_ROOT") / c["EXPERIMENT_ID"]
     fingerprint = stage_fingerprint(c, "agent")
     db_path = folder / "experiment.sqlite"

@@ -45,7 +45,7 @@ python evaluate.py --env experiment.env
 - `provider_evidence` 记录实际部署支持及隔离保证的依据。
 - `groups` 记录至少两组验证。每组使用从未用过的 `a_namespace` 和 `b_namespace`，在同一长前缀上依次执行 A 首次、A 重复、B 首次、B 重复。记录 `a_first`、`a_repeat`、`b_first`、`b_repeat` 各自的 `_hit` 和 `_miss` Token。两次首次请求的缓存命中数为零且 miss 为正，各自的重复请求至少有一次可确认的缓存命中。保留原始测量和服务端证据。
 
-其他端点或本地部署需要先确认其独立缓存机制。缺少可验证报告时，V4.0 入口在发送请求前退出。离线模拟用于检查请求形状和客户端命名空间逻辑。
+严格隔离运行默认要求有效报告。探索性 API 实验可以在独立的公开配置中设置 `AGENT_ALLOW_SHARED_CACHE=true`，使用新的实验 ID。若实际部署缺少有效报告，程序会在启动时发出共享缓存警告，并将探索性状态写入运行与评估配置。此时可将 `AGENT_CACHE_ISOLATION_REPORT` 指向原始失败报告，以便追溯其指纹。客户端仍为各模式发送各自的 `user_id`。跨组缓存可能影响实测 Token 开销、费用及耗时。
 
 继续使用已有的目标清单并指定新实验 ID。以下命令适用于完成后端验证且获准启动的实验。
 

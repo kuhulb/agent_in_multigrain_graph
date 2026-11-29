@@ -475,6 +475,7 @@ def evaluate(folder, options):
             evaluation_input_sha256=labels_hash,
             evaluation_version=EVAL_VERSION,
             inference_wall_seconds=manifest.get("inference_wall_seconds"),
+            cache_isolation=manifest.get("cache_isolation"),
         ),
     )
     print("EVALUATION", output)

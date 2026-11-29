@@ -1543,11 +1543,28 @@ def test_v40_mocked_http_end_to_end_and_exports(data, config, tmp_path, monkeypa
     snapshots = {r["payload_ordered_json"] for r in exported}
     assert all(ordered_json({**json.loads(wire), "model": "<remote>"}) in snapshots for wire in first.values())
     assert manifest["evaluation_input_sha256"] == digest(read_json(folder / "evaluation_inputs.json"))
-    separate = dict(config, EXPERIMENT_ID="mock_v40_second", AGENT_REPEAT_IDS="0")
+    write_json(tmp_path / "failed_cache_fixture.json", dict(
+        report, status="failed", valid_for_formal_run=False,
+    ))
+    separate = dict(config, EXPERIMENT_ID="mock_v40_second", AGENT_REPEAT_IDS="0",
+                    AGENT_CACHE_ISOLATION_REPORT="failed_cache_fixture.json")
+    with pytest.raises(ConfigFailure, match="does not verify"):
+        main.run(separate)
+    separate["AGENT_ALLOW_SHARED_CACHE"] = "true"
     assert main.run(separate) == 0
-    second = read_json(tmp_path / "runs/mock_v40_second/manifest.json")
+    second_folder = tmp_path / "runs/mock_v40_second"
+    second = read_json(second_folder / "manifest.json")
     assert second["probe_namespace_prefix"] != manifest["probe_namespace_prefix"]
     assert set(second["mode_namespaces"].values()).isdisjoint(groups.values())
+    shared = second["cache_isolation"]
+    assert shared["mechanism"] == "shared_cache" and shared["strict_isolation_verified"] is False
+    assert shared["exploratory"] and shared["report_status"] == "failed"
+    assert shared["unverified_report_sha256"] == digest(read_json(tmp_path / "failed_cache_fixture.json"))
+    assert "verification_sha256" not in shared
+    assert read_json(second_folder / "run_config.json")["cache_isolation"] == shared
+    evaluate(second_folder, {})
+    evaluation = next((second_folder / "evaluations").glob("*/*/eval_config.json"))
+    assert read_json(evaluation)["cache_isolation"] == shared
     example_dir = os.environ.get("V40_ACCEPTANCE_OUTPUT")
     if example_dir:
         out = Path(example_dir)
