@@ -153,7 +153,7 @@ def call(name, args, id="call_1", index=0):
 
 
 def search(center, k=1):
-    return {"queries": [{"center": center, "k": k}]}
+    return {"search": [[center, k]]}
 
 
 def test_graph_ids_edges_and_labels_are_separate(tmp_path):
@@ -464,17 +464,33 @@ def test_initial_api_payload_keeps_evidence_and_allows_direct_prediction(
                             else ["search_neighbors", "predict"])
     system, user = [m["content"] for m in payload["messages"]]
     strategies = {
-        "fine_only": "If additional evidence is needed, search the fine-grained graph.",
-        "coarse_only": "If additional evidence is needed, search the coarse-grained graph.",
-        "multi": ("If additional evidence is needed, prioritize coarse-grained evidence. "
-                  "Explore the fine-grained graph when coarse-grained evidence is insufficient."),
+        "fine_only": (
+            "Use the target node's text as the primary evidence. Neighboring nodes provide supplementary "
+            "evidence and may have different topics from the target node.\n\n"
+            "If the available evidence is sufficient, predict directly. Otherwise, search the fine-grained "
+            "graph for additional evidence.\n\n"
+            "Reassess the available evidence after each search. Predict as soon as the evidence is sufficient."
+        ),
+        "coarse_only": (
+            "Use the target node's text as the primary evidence. Communities provide supplementary evidence "
+            "and may contain different topics from the target node.\n\n"
+            "If the available evidence is sufficient, predict directly. Otherwise, search the coarse-grained "
+            "graph for additional evidence.\n\n"
+            "Reassess the available evidence after each search. Predict as soon as the evidence is sufficient."
+        ),
+        "multi": (
+            "Use the target node's text as the primary evidence. Other nodes provide supplementary evidence "
+            "and may have different topics from the target node.\n\n"
+            "If the available evidence is sufficient, predict directly. Otherwise, first search the "
+            "coarse-grained graph for additional evidence.\n\n"
+            "Reassess the available evidence after each search. If further coarse-grained searches are "
+            "unlikely to provide useful evidence, explore the fine-grained graph.\n\n"
+            "Predict as soon as the evidence is sufficient."
+        ),
     }
     assert system == (
         "Your task is to classify the target node into one of the candidate classes.\n\n"
-        "Use the target node's text as the primary evidence. Other nodes provide supplementary "
-        "evidence and may have different topics from the target node.\n\n"
-        f"Predict directly when the available evidence is sufficient. {strategies[mode]}\n"
-        "Avoid unnecessary searches.\n\nProvide a brief reason in English for each action.\n\n"
+        f"{strategies[mode]}\n\nProvide a brief reason in English for each action.\n\n"
         "Candidate classes:\na: A\nb: B"
     )
     target_and_rest = user.split("\n\n", 1)[0]
@@ -484,12 +500,12 @@ def test_initial_api_payload_keeps_evidence_and_allows_direct_prediction(
     assert user.endswith("Remaining budget: 6")
     for tool in tools:
         params = tool["function"]["parameters"]
-        assert next(iter(params["properties"])) == params["required"][0] == "reason"
+        assert list(params["properties"])[-1] == params["required"][-1] == "reason"
         assert "maxLength" not in params["properties"]["reason"]
     assert tools[-1]["function"]["parameters"]["properties"]["prediction"]["enum"] == ["a", "b"]
     assert "evidence_ids" not in tools[-1]["function"]["parameters"]["properties"]
     saved = json.loads(store.db.execute("SELECT payload FROM requests").fetchone()[0])
-    assert [list(x["function"]["parameters"]["properties"])[0] for x in saved["tools"]] == ["reason"] * len(tools)
+    assert [list(x["function"]["parameters"]["properties"])[-1] for x in saved["tools"]] == ["reason"] * len(tools)
     if mode == "fine_only":
         assert "C:" not in json.dumps(tools) and "coarse-grained" not in json.dumps(tools)
     if mode == "coarse_only":
@@ -724,7 +740,7 @@ def test_unusable_output_repairs_once_then_stops(data, config, tmp_path, monkeyp
     assert len(received) == 2 and task["status"] == "protocol_failure" and task["failure_code"] == code
     assert task["state"]["counts"]["model_rounds"] == 1
     assert task["state"]["counts"]["graph_tool_calls"] == 0 and not task["state"]["neighbor_sent"]
-    assert received[1]["messages"] == received[0]["messages"] + [{"role":"user","content":main.RETRY_PROMPT}]
+    assert received[1]["messages"] == received[0]["messages"] + [{"role":"user","content":main.retry_prompt(code)}]
     assert task["state"]["messages"] == received[0]["messages"]
     assert received[1]["tools"] == received[0]["tools"]
     assert [r[0] for r in store.db.execute("SELECT rejected FROM requests ORDER BY generation")] == [1, 1]
@@ -959,27 +975,28 @@ def test_deepseek_relay_tool_round_trip(remote_config, tmp_path, monkeypatch):
         assert namespace.startswith("fake_probe_") and namespace not in config["_cache_namespaces"].values()
         mode = namespace.removeprefix("fake_probe_")
         history = payload["messages"]
-        instruction = history[-1]["content"]
-        name = instruction.split()[1]
-        args = json.loads(instruction.split("arguments: ", 1)[1])
+        instructions = history[-1]["content"].splitlines()
         previous = histories.setdefault(mode, [])
         if previous:
             assert history[:len(previous[-1])] == previous[-1]
-            assert [msg["role"] for msg in history[-3:]] == ["assistant", "tool", "user"]
-            assert history[-2]["tool_call_id"] == f"call_{len(previous)}"
-            assert history[-3]["content"] == "synthetic ordinary text"
+            last_assistant = next(m for m in reversed(history[:-1]) if m["role"] == "assistant")
+            tool_ids = [m["tool_call_id"] for m in history if m["role"] == "tool"]
+            assert [call["id"] for call in last_assistant["tool_calls"]] == tool_ids[-len(last_assistant["tool_calls"]):]
+            assert last_assistant["content"] == "synthetic ordinary text"
         previous.append(history)
-        assert payload["tools"] == (main.prediction_only(schemas[mode]) if name == "predict" else schemas[mode])
-        # Missing reason is diagnostic rather than fatal.
-        args.pop("reason")
-        return httpx.Response(200, json=native_response(
-            [call(name, args, id=f"call_{len(previous)}")], content="synthetic ordinary text",
-        ))
+        output = []
+        for i, instruction in enumerate(instructions):
+            name = instruction.split()[1]
+            args = json.loads(instruction.split("arguments: ", 1)[1])
+            assert payload["tools"] == (main.prediction_only(schemas[mode]) if name == "predict" else schemas[mode])
+            args.pop("reason")
+            output.append(call(name, args, id=f"call_{len(previous)}_{i}"))
+        return httpx.Response(200, json=native_response(output, content="synthetic ordinary text"))
 
     monkeypatch.setattr(httpx, "get", lambda *a, **k: pytest.fail("unexpected /models request"))
     monkeypatch.setattr(httpx, "post", post)
     main.verify_tool_capability(store, config, CLASSES, schemas, counter)
-    assert sorted(map(len, histories.values())) == [2, 2, 3]
+    assert sorted(map(len, histories.values())) == [2, 2, 2]
     capabilities = store.meta("remote_tool_capabilities")
     assert capabilities["batched_queries_verified"] and capabilities["predict_only_verified"]
     assert capabilities["reasons"]["missing"] == 7
@@ -1335,7 +1352,7 @@ def test_saved_round_survives_failed_transaction_and_resumes_without_duplicate_c
     import httpx
 
     called = []
-    raw_args = '{ "reason" : "  exact  ", "queries" : [{ "center" : "F:0", "k" : 1 }] }'
+    raw_args = '{ "reason" : "  exact  ", "search" : [["F:0", 1]] }'
     def post(url, **kwargs):
         called.append(kwargs["json"])
         return httpx.Response(200, json=native_response([
@@ -1455,13 +1472,15 @@ def test_v40_mocked_http_end_to_end_and_exports(data, config, tmp_path, monkeypa
         assert request.url.host == "v40.fixture.invalid"
         assert all(k not in payload for k in ("truth", "label"))
         assert payload["thinking"] == {"type": "disabled"} and payload["tool_choice"] == "required"
-        assert all(next(iter(tool["function"]["parameters"]["properties"])) == "reason" for tool in payload["tools"])
+        assert all(list(tool["function"]["parameters"]["properties"])[-1] == "reason" for tool in payload["tools"])
         number = len(captured)
         if "_probe_" in group:
-            instruction = history[-1]["content"]
-            name = instruction.split()[1]
-            args = json.loads(instruction.split("arguments: ", 1)[1])
-            return httpx.Response(200, json=native_response([call(name, args, id=f"probe_{number}")]))
+            output = []
+            for i, instruction in enumerate(history[-1]["content"].splitlines()):
+                name = instruction.split()[1]
+                args = json.loads(instruction.split("arguments: ", 1)[1])
+                output.append(call(name, args, id=f"probe_{number}_{i}"))
+            return httpx.Response(200, json=native_response(output))
         target = 0 if history[1]["content"].startswith("Target node F:0\n") else 2
         home = data["mapping"][target]
         if len(history) == 2:

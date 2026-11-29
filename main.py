@@ -53,13 +53,33 @@ MODES = {"fine_only", "coarse_only", "multi"}
 TARGET_SPLITS = ("train", "val", "test")
 AGENT_TOOL_CHOICE = "required"
 AGENT_THINKING = {"thinking": {"type": "disabled"}}
-RETRY_PROMPT = "The previous response was invalid. Call an available tool with valid arguments."
+RETRY_PROMPT = "Invalid tool arguments. Call an available tool with valid JSON arguments."
+SEARCH_RETRY_PROMPT = "Invalid search arguments. Provide search as a list of [node ID, k] pairs."
+PREDICTION_RETRY_PROMPT = "Invalid prediction. Select a valid candidate class."
+NORMALIZATION_VERSION = "search-pairs-v1"
 MODE_STRATEGIES = {
-    "fine_only": "If additional evidence is needed, search the fine-grained graph.",
-    "coarse_only": "If additional evidence is needed, search the coarse-grained graph.",
+    "fine_only": (
+        "Use the target node's text as the primary evidence. Neighboring nodes provide supplementary "
+        "evidence and may have different topics from the target node.\n\n"
+        "If the available evidence is sufficient, predict directly. Otherwise, search the fine-grained "
+        "graph for additional evidence.\n\n"
+        "Reassess the available evidence after each search. Predict as soon as the evidence is sufficient."
+    ),
+    "coarse_only": (
+        "Use the target node's text as the primary evidence. Communities provide supplementary evidence "
+        "and may contain different topics from the target node.\n\n"
+        "If the available evidence is sufficient, predict directly. Otherwise, search the coarse-grained "
+        "graph for additional evidence.\n\n"
+        "Reassess the available evidence after each search. Predict as soon as the evidence is sufficient."
+    ),
     "multi": (
-        "If additional evidence is needed, prioritize coarse-grained evidence. "
-        "Explore the fine-grained graph when coarse-grained evidence is insufficient."
+        "Use the target node's text as the primary evidence. Other nodes provide supplementary evidence "
+        "and may have different topics from the target node.\n\n"
+        "If the available evidence is sufficient, predict directly. Otherwise, first search the "
+        "coarse-grained graph for additional evidence.\n\n"
+        "Reassess the available evidence after each search. If further coarse-grained searches are "
+        "unlikely to provide useful evidence, explore the fine-grained graph.\n\n"
+        "Predict as soon as the evidence is sufficient."
     ),
 }
 
@@ -68,10 +88,7 @@ def system_prompt(classes, mode):
     labels = "\n".join(f"{row['class_id']}: {row['name']}" for row in classes)
     return (
         "Your task is to classify the target node into one of the candidate classes.\n\n"
-        "Use the target node's text as the primary evidence. Other nodes provide supplementary "
-        "evidence and may have different topics from the target node.\n\n"
-        f"Predict directly when the available evidence is sufficient. {MODE_STRATEGIES[mode]}\n"
-        "Avoid unnecessary searches.\n\n"
+        f"{MODE_STRATEGIES[mode]}\n\n"
         "Provide a brief reason in English for each action.\n\n"
         f"Candidate classes:\n{labels}"
     )
@@ -87,32 +104,34 @@ def tool_schemas(classes, c=None, *, mode):
     c = c or {}
     if mode not in MODES:
         raise ValueError(f"Unknown Stage 2 mode: {mode}")
-    search_subject, center_description = {
-        "fine_only": ("fine-grained nodes", "ID of a fine-grained node (F:) seen before this round."),
-        "coarse_only": ("coarse-grained nodes", "ID of a coarse-grained node (C:) seen before this round."),
-        "multi": ("nodes", "ID of a fine-grained (F:) or coarse-grained (C:) node seen before this round."),
+    subject, references, distance = {
+        "fine_only": ("fine-grained nodes", "fine-grained node IDs (F:)", "within the graph"),
+        "coarse_only": ("coarse-grained nodes", "coarse-grained node IDs (C:)", "within the graph"),
+        "multi": ("nodes", "fine-grained (F:) or coarse-grained (C:) node IDs", "within the same graph"),
     }[mode]
+    variant = c.get("AGENT_SEARCH_SCHEMA_VARIANT", "prefix_items")
+    if variant not in ("prefix_items", "simplified"):
+        raise ConfigFailure("Invalid AGENT_SEARCH_SCHEMA_VARIANT.")
+    minimum = integer(c, "AGENT_MIN_K", 1, 1)
+    maximum = integer(c, "AGENT_MAX_K", 10, 1)
 
-    def batch(field, description, k_description):
+    def search_schema(description):
+        pair = {"type": "array", "minItems": 2, "maxItems": 2}
+        if variant == "prefix_items":
+            pair.update(prefixItems=[
+                {"type": "string"},
+                {"type": "integer", "minimum": minimum, "maximum": maximum},
+            ], items=False)
+        else:
+            pair["items"] = {}
+            description += f" k must be an integer from {minimum} to {maximum}."
         return {
-            "type": "array", "minItems": 1,
+            "type": "array", "description": description, "minItems": 1,
             "maxItems": integer(c, "AGENT_MAX_SEARCH_CALLS_PER_ROUND", 4, 1),
-            "items": {
-                "type": "object",
-                "properties": {
-                    field: {"type": "string", "description": description},
-                    "k": {
-                        "type": "integer",
-                        "minimum": integer(c, "AGENT_MIN_K", 1, 1),
-                        "maximum": integer(c, "AGENT_MAX_K", 10, 1),
-                        "description": k_description,
-                    },
-                },
-                "required": [field, "k"], "additionalProperties": False,
-            },
+            "items": pair,
         }
 
-    def schema(name, description, reason, field, definition):
+    def schema(name, description, field, definition, reason):
         return {
             "type": "function",
             "function": {
@@ -120,49 +139,52 @@ def tool_schemas(classes, c=None, *, mode):
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "reason": {"type": "string", "description": reason},
                         field: definition,
+                        "reason": {"type": "string", "description": reason},
                     },
-                    "required": ["reason", field],
-                    "additionalProperties": False,
+                    "required": [field, "reason"], "additionalProperties": False,
                 },
             },
         }
 
-    neighbor_description = (
-        f"Retrieve 1-hop neighbors of previously seen {search_subject}, ranked by cosine "
-        "similarity to the target node. "
+    description = (
+        f"Retrieve 1-hop neighbors of previously seen {subject}, ranked by cosine similarity "
+        "to the target node. "
     )
     if mode == "multi":
-        neighbor_description += "F: denotes a fine-grained node and C: denotes a coarse-grained node. "
-    neighbor_description += (
-        "Previously seen nodes are referenced by ID without repeating their text. "
-        "Repeated queries retrieve the next ranked neighbors not yet returned for that center."
+        description += "F: denotes a fine-grained node and C: denotes a coarse-grained node. "
+    description += (
+        "Previously seen nodes are referenced by ID without repeating their text. Repeated searches "
+        "retrieve the next ranked neighbors not yet returned for that node."
     )
     tools = [schema(
-        "search_neighbors", neighbor_description,
-        "Briefly explain what evidence is missing and why these queries may help.", "queries",
-        batch("center", center_description,
-              "Maximum number of neighbors to return, including previously seen neighbors. "
-              "Choose k according to the evidence needed and node degree. "
-              "Generally use smaller k farther from the starting point within the same graph."),
+        "search_neighbors", description, "search",
+        search_schema(
+            f"A list of [node ID, k] pairs. Use {references} seen before this round. "
+            "Each pair retrieves up to k neighbors, including previously seen neighbors. Choose k "
+            "according to the evidence needed and node degree. Generally use smaller k farther "
+            f"from the starting point {distance}."
+        ),
+        "Briefly explain what evidence is missing and why these searches may help.",
     )]
     if mode == "multi":
         tools.append(schema(
             "expand_community",
-            "Retrieve member nodes of previously seen communities, ranked by cosine similarity to "
-            "the target node. Previously seen members are referenced by ID without repeating their "
-            "text. Repeated queries retrieve the next ranked members not yet returned for that community.",
-            "Briefly explain why more detailed evidence from these communities is needed.", "queries",
-            batch("community", "ID of a community (C:) seen before this round.",
-                  "Maximum number of member nodes to return, including previously seen members. "
-                  "Choose k according to the evidence needed and community size."),
+            "Retrieve fine-grained member nodes of previously seen coarse-grained nodes, ranked by "
+            "cosine similarity to the target node. Previously seen nodes are referenced by ID without "
+            "repeating their text. Repeated searches retrieve the next ranked members not yet returned for that node.",
+            "search", search_schema(
+                "A list of [node ID, k] pairs. Use coarse-grained node IDs (C:) seen before this round. "
+                "Each pair retrieves up to k member nodes, including previously seen members. Choose k "
+                "according to the evidence needed and community size."
+            ),
+            "Briefly explain why more detailed evidence from these communities is needed.",
         ))
     tools.append(schema(
         "predict", "Predict the class of the target node based on the available evidence and finish the task.",
-        "Briefly explain the evidence supporting the predicted class.", "prediction",
-        {"type": "string", "enum": [row["class_id"] for row in classes],
-         "description": "The predicted class ID."},
+        "prediction", {"type": "string", "enum": [row["class_id"] for row in classes],
+                       "description": "The predicted class ID."},
+        "Briefly explain the evidence supporting the prediction.",
     ))
     return tools
 
@@ -599,7 +621,7 @@ def parse_calls(message, history=()):
         supplied = field.get("arguments")
         if isinstance(supplied, dict):
             supplied = ordered_json(supplied)
-        call = {"id": call_id, "name": name, "arguments": supplied, "index": index}
+        call = {"id": call_id, "name": name, "arguments": supplied, "raw_arguments": supplied, "index": index}
         args = arguments(call)
         reason = args.get("reason")
         call.update(reason=reason if isinstance(reason, str) else None, reason_issue=reason_issue(args),
@@ -608,12 +630,23 @@ def parse_calls(message, history=()):
     return calls
 
 
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            previous = result[key]
+            if type(previous) is not type(value) or ordered_json(previous) != ordered_json(value):
+                raise ValueError("Conflicting duplicate JSON key.")
+        result[key] = value
+    return result
+
+
 def arguments(call):
     def invalid_constant(_):
         raise ValueError("Invalid JSON constant")
 
     try:
-        value = json.loads(call["arguments"], parse_constant=invalid_constant)
+        value = json.loads(call["arguments"], parse_constant=invalid_constant, object_pairs_hook=unique_object)
     except (ValueError, TypeError, RecursionError) as error:
         raise CallError("INVALID_ARGUMENT", "Arguments must be valid JSON.") from error
     if not isinstance(value, dict):
@@ -781,7 +814,7 @@ def assistant_message(raw_message, calls):
         "tool_calls": [
             {
                 "id": call["id"], "type": "function",
-                "function": {"name": call["name"], "arguments": call["arguments"]},
+                "function": {"name": call["name"], "arguments": call.get("history_arguments") or call["arguments"]},
             }
             for call in calls
         ],
@@ -854,11 +887,105 @@ def tool_messages(calls, results):
     ]
 
 
-def graph_queries(args):
-    queries = args.get("queries")
-    if set(args) - {"reason", "queries"} or not isinstance(queries, list) or not queries:
-        raise CallError("invalid_args", "Invalid queries.")
-    return queries
+def canonical_node(value):
+    if isinstance(value, str) and value[:2] in ("f:", "c:"):
+        return value[:1].upper() + value[1:]
+    return value
+
+
+def normalize_search(args, name):
+    """Convert only unambiguous expressions; preserve item order and invalid item positions."""
+    aliases = ("node", "center", "community")
+    tags = set()
+
+    def error_item(value):
+        return {"_pair_error": True, "_raw_pair": value}
+
+    def item(value):
+        if isinstance(value, list):
+            if len(value) != 2:
+                return error_item(value)
+            node, k = value
+        elif isinstance(value, dict):
+            if set(value) - {*aliases, "k"} or "k" not in value:
+                return error_item(value)
+            nodes = [canonical_node(value[a]) for a in aliases if a in value]
+            if not nodes or any(type(n) is not type(nodes[0]) or n != nodes[0] for n in nodes):
+                return error_item(value)
+            node, k = nodes[0], value["k"]
+            tags.add("object_item")
+        else:
+            return error_item(value)
+        if not isinstance(node, str):
+            return error_item(value)
+        normalized = canonical_node(node)
+        if normalized != node:
+            tags.add("prefix_case")
+        return [normalized, k]
+
+    def sequence(value, *, search):
+        if not isinstance(value, list) or not value:
+            raise CallError("INVALID_SEARCH", "Invalid search arguments.")
+        if search and len(value) == 2 and isinstance(value[0], str):
+            tags.add("single_pair")
+            value = [value]
+        return [item(entry) for entry in value]
+
+    if set(args) - {"reason", "search", "queries", *aliases, "k"}:
+        raise CallError("INVALID_SEARCH", "Invalid search arguments.")
+    forms = []
+    if "search" in args:
+        forms.append(sequence(args["search"], search=True))
+    if "queries" in args:
+        tags.add("queries_alias")
+        forms.append(sequence(args["queries"], search=False))
+    if any(key in args for key in (*aliases, "k")):
+        tags.add("flat")
+        flat = item({key: value for key, value in args.items() if key in (*aliases, "k")})
+        if isinstance(flat, dict):
+            raise CallError("INVALID_SEARCH", "Invalid search arguments.")
+        forms.append([flat])
+    if not forms:
+        raise CallError("INVALID_SEARCH", "Invalid search arguments.")
+    pairs = forms[0]
+    if len(forms) > 1:
+        # Combining expressions requires complete, identically typed ordered actions.
+        if any(any(isinstance(p, dict) for p in form) for form in forms) or any(
+            ordered_json(form) != ordered_json(pairs) for form in forms[1:]
+        ):
+            raise CallError("INVALID_SEARCH", "Ambiguous search arguments.")
+        tags.add("equivalent_forms")
+    field = "community" if name == "expand_community" else "center"
+    queries = [
+        {"_pair_error": True} if isinstance(pair, dict) else {field: pair[0], "k": pair[1]}
+        for pair in pairs
+    ]
+    # k validation and graph permissions remain per-source execution checks.
+    has_shape_errors = any(isinstance(pair, dict) for pair in pairs)
+    if has_shape_errors:
+        tags.add("invalid_pair")
+    direct = not tags and set(args) <= {"search", "reason"}
+    normalized = {"search": [pair["_raw_pair"] if isinstance(pair, dict) else pair for pair in pairs]}
+    if "reason" in args:
+        normalized["reason"] = args["reason"]
+    return {
+        "normalized_arguments": normalized, "queries": queries,
+        "normalization_types": sorted(tags), "standard_protocol": direct,
+        "structural_count": sum("_pair_error" not in q for q in queries),
+        "history_arguments": None if direct else ordered_json(normalized),
+    }
+
+
+def prepare_search(call):
+    if "normalized_arguments" in call:
+        return call
+    normalized = normalize_search(arguments(call), call["name"])
+    call.update(normalized)
+    return call
+
+
+def graph_queries(args, name="search_neighbors"):
+    return normalize_search(args, name)["queries"]
 
 
 def context_input_limit(c):
@@ -875,15 +1002,13 @@ def pack_tool_batch(data, start, assistant, calls, c, counter, schemas, *, repea
     step = start["counts"]["model_rounds"]
     per_round = integer(c, "AGENT_MAX_SEARCH_CALLS_PER_ROUND", 4, 1)
     limit = context_input_limit(c)
-    msg = assistant_message(assistant, calls)
     parsed = []
     for call in calls:
-        try:
-            if call["name"] not in ("search_neighbors", "expand_community"):
-                raise CallError("unknown_tool", "Unknown graph tool")
-            parsed.append((graph_queries(arguments(call)), None))
-        except CallError as error:
-            parsed.append(([], {"code": error.code, "message": str(error)}))
+        if call["name"] not in ("search_neighbors", "expand_community"):
+            raise CallError("UNDISCLOSED_TOOL", "Called a tool not disclosed this round.")
+        prepare_search(call)
+        parsed.append((call["queries"], None))
+    msg = assistant_message(assistant, calls)
     caps = {}
     while True:
         state = copy.deepcopy(start)
@@ -899,6 +1024,8 @@ def pack_tool_batch(data, start, assistant, calls, c, counter, schemas, *, repea
                 position += 1
                 key = (call_index, item_index)
                 try:
+                    if "_pair_error" in args:
+                        raise CallError("invalid_args", "Invalid search pair. Expected [node ID, k].")
                     if position > per_round:
                         raise CallError("round_limit", "Round query limit reached.")
                     row, new, known = query(
@@ -1057,26 +1184,31 @@ def verify_tool_capability(store, c, classes, schemas, counter):
     k = integer(c, "AGENT_MIN_K", 1, 1)
     size = min(2, integer(c, "AGENT_MAX_SEARCH_CALLS_PER_ROUND", 4, 1))
     reasons = {"normal": 0, "missing": 0, "type": 0, "empty": 0, "long": 0}
+    normalizations = {}
     for mode in namespaces:
         tools = schemas[mode]
         owner = f"capability:agent:{capability_hash[:16]}:{mode}"
         centers = {
-            "fine_only": ("F:0", "F:1"), "coarse_only": ("C:0", "C:1"), "multi": ("C:0", "F:1"),
-        }[mode]
-        stages = [("search_neighbors", [{"center": node, "k": k} for node in centers[:size]])]
+            "fine_only": ("F:0",), "coarse_only": ("C:0", "C:1"), "multi": ("C:0", "F:1"),
+        }[mode][:size]
+        requested = [("search_neighbors", {"search": [[node, k] for node in centers],
+                                           "reason": "Validate the tool interface."})]
         if mode == "multi":
-            stages.append(("expand_community", [{"community": f"C:{n}", "k": k} for n in range(size)]))
-        stages.append(("predict", None))
+            requested.append(("expand_community", {
+                "search": [[f"C:{n}", k] for n in range(size)],
+                "reason": "Validate the member search interface.",
+            }))
+        stages = [
+            requested,
+            [("predict", {"prediction": class_id, "reason": "Validate the prediction interface."})],
+        ]
         messages = [{"role": "system", "content": "Validate native tool calls. Follow each user instruction."}]
-        for step, (name, expected) in enumerate(stages, 1):
-            args = {"reason": "Validate the tool interface."}
-            if expected is None:
-                args["prediction"] = class_id
-                disclosed = prediction_only(tools)
-            else:
-                args["queries"] = expected
-                disclosed = tools
-            instruction = f"Call {name} once with these arguments: {ordered_json(args)}"
+        for step, expected in enumerate(stages, 1):
+            disclosed = prediction_only(tools) if step == 2 else tools
+            instruction = "\n".join(
+                f"Call {name} once with these arguments: {ordered_json(args)}"
+                for name, args in expected
+            )
             messages = messages + [{"role": "user", "content": instruction}]
             payload = agent_payload(c, messages, disclosed, probe=True,
                                     namespace=f"{c['_probe_namespace']}_{mode}")
@@ -1088,15 +1220,23 @@ def verify_tool_capability(store, c, classes, schemas, counter):
                 raise ConfigFailure(f"{mode} tool_choice=required capability check failed: {error}") from error
             try:
                 message, calls = tool_response(raw, messages)
-                if len(calls) != 1 or calls[0]["name"] != name:
-                    raise ValueError("Expected one native tool call of the requested kind.")
-                call = calls[0]
-                args = arguments(call)
-                if expected is None:
-                    validate_prediction(args, classes)
-                elif graph_queries(args) != expected or any(type(item["k"]) is not int for item in args["queries"]):
-                    raise ValueError("Unexpected batch arguments.")
-                reasons[call["reason_issue"] or "normal"] += 1
+                if [call["name"] for call in calls] != [name for name, _ in expected]:
+                    raise ValueError("Unexpected native tool call count or order.")
+                for call, (name, expected_args) in zip(calls, expected, strict=True):
+                    args = arguments(call)
+                    if name == "predict":
+                        validate_prediction(args, classes)
+                    else:
+                        prepare_search(call)
+                        pairs = call["normalized_arguments"]["search"]
+                        if pairs != expected_args["search"] or any(type(pair[1]) is not int for pair in pairs):
+                            raise ValueError("Unexpected search pairs.")
+                        # The capability check must demonstrate native pair generation, not just compatibility.
+                        if not call["standard_protocol"]:
+                            raise ValueError("The deployment did not generate the standard search pair protocol.")
+                    reasons[call["reason_issue"] or "normal"] += 1
+                    for tag in call.get("normalization_types", []):
+                        normalizations[tag] = normalizations.get(tag, 0) + 1
                 actual = (raw.get("usage") or {}).get("prompt_tokens")
                 margin = integer(c, "AGENT_CONTEXT_SAFETY_TOKENS", 256)
                 if actual is None and counter.exact:
@@ -1105,10 +1245,11 @@ def verify_tool_capability(store, c, classes, schemas, counter):
                     estimate = counter(messages, disclosed, payload=payload)
                     if (abs(actual - estimate) if counter.exact else actual - estimate) > margin:
                         raise ValueError("Tokenizer or prompt token count mismatch.")
-                feedback = "Prediction accepted." if name == "predict" else "Tool call verified."
-                messages = messages + [assistant_message(message, calls), {
-                    "role": "tool", "tool_call_id": call["id"], "content": feedback,
-                }]
+                messages = messages + [assistant_message(message, calls)] + [
+                    {"role": "tool", "tool_call_id": call["id"],
+                     "content": "Prediction accepted." if call["name"] == "predict" else "Tool call verified."}
+                    for call in calls
+                ]
             except (ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
                 failure = {"owner": owner, "step_id": step, "attempt_id": aid,
                            "code": "TOOL_PROBE_FAILED", "exposed": False}
@@ -1118,6 +1259,9 @@ def verify_tool_capability(store, c, classes, schemas, counter):
                 raise ConfigFailure(f"{mode} tool_choice=required capability check failed at round {step}: {error}") from error
     store.set_meta("remote_tool_capabilities", {
         "modes": list(namespaces), "tool_choice": AGENT_TOOL_CHOICE, "predict_only_verified": True,
+        "search_schema_variant": c.get("AGENT_SEARCH_SCHEMA_VARIANT", "prefix_items"),
+        "normalization_types": normalizations,
+        "native_pairs_verified": True, "multi_native_calls_verified": "multi" in namespaces,
         "batched_queries_verified": size > 1, "queries_per_call_verified": size,
         "reasons": reasons, "token_count": "local_tokenizer" if counter.exact else "utf8_envelope_estimate",
     })
@@ -1141,6 +1285,28 @@ def sample_payload(c, state, schemas, messages, *, generation=0, repeat=0, decis
     )
 
 
+def retry_prompt(code):
+    if code in ("INVALID_SEARCH", "REPEATED_INVALID_ACTION"):
+        return SEARCH_RETRY_PROMPT
+    if code in ("INVALID_PREDICTION", "CONFLICTING_PREDICTIONS"):
+        return PREDICTION_RETRY_PROMPT
+    return RETRY_PROMPT
+
+
+def invalid_signature(calls, results):
+    """Only consecutive identical, nonstructural failures without executed queries form a loop."""
+    errors = []
+    for call, result in zip(calls, results, strict=True):
+        rows = result.get("by_source", [])
+        for query_args, row in zip(call.get("queries", []), rows, strict=True):
+            if row["executed"] or row["status"] in ("exhausted", "context_limited", "empty", "partial", "ok"):
+                return None
+            if "_pair_error" in query_args:
+                return None
+            errors.append([call["name"], row["source"], query_args.get("k"), row["status"]])
+    return ordered_json(errors) if errors else None
+
+
 def handle_round(store, key, task, data, c, classes, schemas, counter):
     started = time.monotonic()
     if task.get("active") is None:
@@ -1154,7 +1320,7 @@ def handle_round(store, key, task, data, c, classes, schemas, counter):
     tools, _ = request_tools(data, start, c, schemas, decision=True)
     messages = list(start["messages"])
     if generation:
-        messages.append({"role": "user", "content": RETRY_PROMPT})
+        messages.append({"role": "user", "content": active.get("retry_prompt", RETRY_PROMPT)})
 
     def payload_for(tools):
         return sample_payload(c, start, tools, messages, generation=generation,
@@ -1189,6 +1355,21 @@ def handle_round(store, key, task, data, c, classes, schemas, counter):
         predicted = [validate_prediction(arguments(call), classes) for call in predictions]
         if len(set(predicted)) > 1:
             raise CallError("CONFLICTING_PREDICTIONS", "Conflicting predictions.")
+        structural = 0
+        for call in calls:
+            if call["name"] in ("search_neighbors", "expand_community"):
+                prepare_search(call)
+                structural += call["structural_count"]
+        if not predictions and not structural:
+            raise CallError("INVALID_SEARCH", "No structurally valid search pair.")
+        if not predictions:
+            state, results = pack_tool_batch(data, start, message, calls, c, counter, schemas,
+                                             repeat=task["repeat_id"])
+            signature = invalid_signature(calls, results) if state is not None else None
+            if signature and signature == start.get("last_invalid_signature"):
+                raise CallError("REPEATED_INVALID_ACTION", "Repeated invalid search without progress.")
+            if state is not None:
+                state["last_invalid_signature"] = signature
     except CallError as error:
         task["elapsed_seconds"] = task.get("elapsed_seconds", 0) + time.monotonic() - started
         failure = {
@@ -1196,6 +1377,29 @@ def handle_round(store, key, task, data, c, classes, schemas, counter):
             "attempt_id": aid, "code": error.code, "message": str(error), "exposed": False,
         }
         event = None
+        failure["calls"] = calls
+        if generation and error.code == "REPEATED_INVALID_ACTION":
+            consumed = store.db.execute(
+                "SELECT count(DISTINCT step || ':' || generation) FROM requests WHERE owner=? AND status <> 'prepared'",
+                (key,),
+            ).fetchone()[0]
+            can_predict = (
+                remaining(start, c)["model_rounds"] > 0
+                and consumed < integer(c, "AGENT_MAX_MODEL_ROUNDS", 14, 1)
+            )
+            if can_predict:
+                start = copy.deepcopy(start)
+                start["force_submit_next"] = True
+                start["forced_prediction_reason"] = "repeated_invalid_action"
+                start["last_invalid_signature"] = None
+                task.update(state=start, active=None)
+                event = {
+                    "step_id": step, "generation_index": generation, "event_status": "repeat_error_predict_only",
+                    "code": error.code, "attempt_id": aid, "calls": calls, "results": [],
+                    "remaining_before": remaining(active["start"], c), "remaining_after": remaining(start, c),
+                }
+                store.commit_step(key, task, event, rejection=(aid, failure))
+                return
         if generation:
             task.update(status="protocol_failure", failure_code=error.code, prediction=None,
                         state=start, active=None)
@@ -1206,6 +1410,7 @@ def handle_round(store, key, task, data, c, classes, schemas, counter):
             }
         else:
             active["generation"] = 1
+            active["retry_prompt"] = retry_prompt(error.code)
         store.commit_step(key, task, event, rejection=(aid, failure))
         return
 
@@ -1218,7 +1423,9 @@ def handle_round(store, key, task, data, c, classes, schemas, counter):
         ]
         state["messages"] = start["messages"] + [assistant_message(message, calls)] + tool_messages(calls, results)
         rem = remaining(start, c)
-        if capacity_predict or start.get("force_submit_next"):
+        if start.get("forced_prediction_reason"):
+            trigger = start["forced_prediction_reason"]
+        elif capacity_predict or start.get("force_submit_next"):
             trigger = "context_replan"
         elif names != ["predict"]:
             trigger = "model"
@@ -1233,8 +1440,6 @@ def handle_round(store, key, task, data, c, classes, schemas, counter):
                     submit_after_failed_tool_round=start.get("last_event_status") == "tool_failed")
         event_status = "submitted"
     else:
-        state, results = pack_tool_batch(data, start, message, calls, c, counter, schemas,
-                                         repeat=task["repeat_id"])
         if state is None:
             state = copy.deepcopy(start)
             state["force_submit_next"] = True
@@ -1261,7 +1466,7 @@ def handle_round(store, key, task, data, c, classes, schemas, counter):
         for call in calls:
             name = call["name"]
             if name == "search_neighbors":
-                queries = arguments(call).get("queries")
+                queries = call.get("queries")
                 for item in queries if isinstance(queries, list) else []:
                     center = item.get("center") if isinstance(item, dict) else None
                     level = center[:2] if isinstance(center, str) else ""
@@ -1464,7 +1669,7 @@ def agent_modes(c):
     return modes
 
 
-def run(c):
+def run(c, *, capability_only=False):
     c = {**c, "AGENT_ENABLE_THINKING": "false"}
     modes = agent_modes(c)
     repeats = [int(x) for x in csv_values(c, "AGENT_REPEAT_IDS", "0")]
@@ -1503,7 +1708,10 @@ def run(c):
         prompts = {mode: system_prompt(classes, mode) for mode in sorted(MODES)}
         schema_hash = digest({mode: ordered_json(tools) for mode, tools in schemas.items()})
         store.pin("prompt_schema", digest({
-            "system": prompts, "ordered_schema": schema_hash, "retry_prompt": RETRY_PROMPT,
+            "system": prompts, "ordered_schema": schema_hash,
+            "retry_prompts": [RETRY_PROMPT, SEARCH_RETRY_PROMPT, PREDICTION_RETRY_PROMPT],
+            "normalization": NORMALIZATION_VERSION,
+            "schema_variant": c.get("AGENT_SEARCH_SCHEMA_VARIANT", "prefix_items"),
             "rendering_and_execution": AGENT_ALGORITHM, "cache_mechanism": isolation["mechanism"],
             "tool_choice": AGENT_TOOL_CHOICE, "thinking": AGENT_THINKING,
         }))
@@ -1550,6 +1758,10 @@ def run(c):
                 "experiment_id": c["EXPERIMENT_ID"],
                 "algorithm": AGENT_ALGORITHM,
                 "thinking_request": AGENT_THINKING,
+                "search_schema_variant": c.get("AGENT_SEARCH_SCHEMA_VARIANT", "prefix_items"),
+                "normalization_version": NORMALIZATION_VERSION,
+                "renderer_version": "v4.0",
+                "dynamic_disclosure_version": "v4.0",
                 "tool_choice": AGENT_TOOL_CHOICE,
                 "git_commit_sha": source["commit"],
                 "git_dirty": source["dirty"],
@@ -1585,6 +1797,10 @@ def run(c):
             manifest["deployment"] = store.meta("AGENT_deployment")
             manifest["prompt_schema_sha256"] = store.meta("prompt_schema")
             write_json(folder / "manifest.json", manifest)
+            if capability_only:
+                store.export(folder / "exports")
+                print("CAPABILITY_FINISHED", folder, flush=True)
+                return 0
             dispatch_started = time.monotonic()
             try:
                 run_tasks(store, plan, data, runtime, classes, schemas, counter)
@@ -1610,6 +1826,8 @@ def main():
     parser.add_argument("--target-seed", type=int)
     parser.add_argument("--target-plan", help="Use an existing evaluation node plan")
     parser.add_argument("--experiment-id")
+    parser.add_argument("--capability-only", action="store_true",
+                        help="Verify the selected tool schema without running classification tasks")
     args = parser.parse_args()
     try:
         agent_modes(load_env(args.env))
@@ -1630,7 +1848,7 @@ def main():
             c["AGENT_TARGET_" + name.upper()] = str(value)
     for cycle in range(integer(c, "MAX_RECOVERY_CYCLES_PER_LAUNCH", 3, 1)):
         try:
-            raise SystemExit(run(c))
+            raise SystemExit(run(c, capability_only=args.capability_only))
         except RetryLater:
             if cycle + 1 < integer(c, "MAX_RECOVERY_CYCLES_PER_LAUNCH", 3, 1):
                 time.sleep(integer(c, "RETRY_COOLDOWN_SECONDS", 60))

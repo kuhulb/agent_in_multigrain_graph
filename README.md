@@ -4,10 +4,12 @@
 
 ## 实验思路
 
-V4.0 Stage 2 比较 `fine_only`、`coarse_only` 和 `multi`。各组使用同一份固定节点清单、原有 Stage 1 图产物和类别映射，各自维护独立对话及检索状态。
+V4.1 Stage 2 比较 `fine_only`、`coarse_only` 和 `multi`。各组使用同一份固定节点清单、原有 Stage 1 图产物和类别映射，各自维护独立对话及检索状态。
 
 - `fine_only` 的初始输入包含目标文本及原图度数，`coarse_only` 包含目标文本及所属超节点证据，`multi` 同时接收两类初始证据。
-- 模型通过 `search_neighbors` 查询一跳邻居，通过 `expand_community` 展开社区，通过 `predict` 提交类别。模型只接收当轮可用的工具。每次调用包含理由，理由异常只计入日志。
+- 模型通过 `search_neighbors` 查询一跳邻居，通过 `expand_community` 展开社区，通过 `predict` 提交类别。两个搜索工具统一使用 `{"search":[["C:12",3]],"reason":"..."}`，预测使用 `{"prediction":"3","reason":"..."}`。Schema 将 reason 放在最后，实际生成顺序自由。模型只接收当轮可用的工具。
+- 参数解析接受文档规定的无歧义旧格式。原始响应和参数完整保存，兼容动作在写入新一轮有效历史前转为标准二元数组。列表内结构错误按位置反馈，能理解的查询仍按原权限和预算执行。缺失或冲突的整体搜索意图触发有限回滚修复。
+- 连续两轮重复相同非法动作且没有执行进展时，回滚第二轮并给出一次临时修复机会。修复仍重复时，在剩余轮次、请求及容量允许范围内进入仅预测路径。已见引用披露的新关系属于有效执行。
 - 邻居与成员按未舍入的余弦相似度排序，分数相同按节点 ID 排序。按来源续取，已见节点占用 `k` 但只显示引用。容量不足时，每个来源只交付排名前缀。
 - 工具反馈按查询来源分组，正文原样逐行缩进。Stage 2 仍读取项目现有的论文式构图产物，其他数据集须先生成兼容的产物。
 - SQLite 保存原始脱敏响应、按原顺序序列化的请求、有效工具轨迹和失败记录。致命协议错误回滚到最近有效状态，并给出一次临时重试提示。评估可只读打开旧版实验数据库。
@@ -47,11 +49,17 @@ python evaluate.py --env experiment.env
 
 严格隔离运行默认要求有效报告。探索性 API 实验可以在独立的公开配置中设置 `AGENT_ALLOW_SHARED_CACHE=true`，使用新的实验 ID。若实际部署缺少有效报告，程序会在启动时发出共享缓存警告，并将探索性状态写入运行与评估配置。此时可将 `AGENT_CACHE_ISOLATION_REPORT` 指向原始失败报告，以便追溯其指纹。客户端仍为各模式发送各自的 `user_id`。跨组缓存可能影响实测 Token 开销、费用及耗时。
 
+### V4.1 工具协议验收
+
+`AGENT_SEARCH_SCHEMA_VARIANT=prefix_items` 为默认版本。若真实部署拒绝该 Schema 或不能生成正确二元数组，可将三个模式统一设置为 `simplified`，并使用独立实验 ID，保留失败探测记录。探测验证单节点、同工具批量、Multi 同轮粗细邻居与社区展开、以及仅预测路径。
+
+`python main.py --env experiment.env --capability-only` 仅执行工具能力检查并保存记录。通过后，以相同配置和实验 ID 再运行入口，会复用已经持久化的能力结果，然后开始分类任务。实际修改 Schema 变体后使用新 ID。能力请求使用独立 probe 命名空间，用量与样本分别统计。
+
 继续使用已有的目标清单并指定新实验 ID。以下命令适用于完成后端验证且获准启动的实验。
 
 ```bash
-python main.py --env experiment.env --target-plan data/cora/eval_plans/cora_train100_seed234.json --experiment-id cora_train100_v40
-python evaluate.py --env experiment.env --experiment-dir experiments/cora_train100_v40
+python main.py --env experiment.env --target-plan data/cora/eval_plans/cora_train100_seed234.json --experiment-id cora_train100_v41
+python evaluate.py --env experiment.env --experiment-dir experiments/cora_train100_v41
 ```
 
 导出样本预测、理由、工具调用与失败尝试，并汇报各模式准确率、Macro-F1、同节点配对指标、缓存 Token、逻辑查询数及耗时。服务端未提供的用量留空。理由异常统计将超过 1,000 字符的理由标记为长理由，日志保留全文。运行墙钟记录各次进入正式任务调度后的累计时间，API 尝试及 probe 用量另有记录。

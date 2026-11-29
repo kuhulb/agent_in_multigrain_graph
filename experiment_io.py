@@ -18,7 +18,7 @@ import uuid
 
 VERSION = 3
 ALGORITHM = "multigrain-v3.1"
-AGENT_ALGORITHM = "multigrain-agent-v4.0"
+AGENT_ALGORITHM = "multigrain-agent-v4.1"
 TOKEN_FIELDS = (
     "input_tokens",
     "output_tokens",
@@ -631,6 +631,49 @@ def result_for_task(db, key, task, include_trace=True):
                     counts["reason_first"] += next(iter(args), None) == "reason"
                     counts["reason_anomalies"] += reason_issue(args) is not None
         result["first_action"] = state.get("first_action")
+    protocol_row = db.execute("SELECT value FROM meta WHERE key='agent_protocol'").fetchone()
+    if protocol_row and json.loads(protocol_row[0]) == "multigrain-agent-v4.1":
+        protocol = {
+            "accepted_standard_search_calls": 0, "accepted_compatible_search_calls": 0,
+            "requested_subqueries_in_accepted_calls": 0, "pair_structure_errors": 0,
+            "semantic_query_errors": 0, "queries_without_new_text": 0,
+            "repeated_error_repairs": 0, "repeated_error_predict_only": 0,
+            "unrecoverable_argument_errors": 0,
+        }
+        normalization_types = {}
+        for row in db.execute("SELECT key,data FROM events WHERE key LIKE ?", (key + ":%",)):
+            event = json.loads(row["data"])
+            if row["key"].rsplit(":", 1)[0] != key:
+                continue
+            protocol["repeated_error_predict_only"] += event["event_status"] == "repeat_error_predict_only"
+            for call, feedback in zip(event.get("calls", []), event.get("results", [])):
+                if "normalized_arguments" not in call:
+                    continue
+                standard = call["standard_protocol"]
+                protocol["accepted_standard_search_calls" if standard else "accepted_compatible_search_calls"] += 1
+                protocol["requested_subqueries_in_accepted_calls"] += len(call["queries"])
+                for tag in call["normalization_types"]:
+                    normalization_types[tag] = normalization_types.get(tag, 0) + 1
+                fresh = {entry["ref"] for entry in feedback.get("new_evidence", [])}
+                for query_args, source in zip(call["queries"], feedback.get("by_source", [])):
+                    protocol["pair_structure_errors"] += "_pair_error" in query_args
+                    protocol["semantic_query_errors"] += (
+                        "_pair_error" not in query_args and source["status"] in (
+                            "invalid_center", "invalid_args", "mode_forbidden", "duplicate",
+                        )
+                    )
+                    protocol["queries_without_new_text"] += source["executed"] and not any(
+                        item["ref"] in fresh for item in source["items"]
+                    )
+                    fresh.difference_update(item["ref"] for item in source["items"])
+        for row in db.execute("SELECT data FROM failures"):
+            failure = json.loads(row["data"])
+            if failure.get("owner") == key and failure.get("code") == "REPEATED_INVALID_ACTION":
+                protocol["repeated_error_repairs"] += failure.get("generation_index") == 0
+            if failure.get("owner") == key and failure.get("code") in ("INVALID_SEARCH", "INVALID_ARGUMENT"):
+                protocol["unrecoverable_argument_errors"] += 1
+        result["protocol_statistics"] = dict(protocol, normalization_types=normalization_types)
+        counts.update(protocol)
     result["counts"] = counts
     if task["status"] == "submitted" and "evidence_ids" in task and "first_seen_step" in state:
         refs = task["evidence_ids"]

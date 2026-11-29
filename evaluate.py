@@ -124,7 +124,7 @@ def evaluate_rows(results, label_data, options):
     targets = options["planned_targets"]
     modes = options["modes"]
     repeats = options["repeat_ids"]
-    v40 = options.get("algorithm") == "multigrain-agent-v4.0"
+    v40 = options.get("algorithm") in ("multigrain-agent-v4.0", "multigrain-agent-v4.1")
     if any(len(x) != len(set(x)) or not x for x in (targets, modes, repeats)):
         raise ValueError("Nonempty unique plan fields required")
     classes = [x["class_id"] for x in label_data["classes"]]
@@ -250,6 +250,11 @@ def evaluate_rows(results, label_data, options):
                 "returned_relations", "seen_relations", "duplicate_queries", "new_fine_nodes",
                 "new_coarse_nodes", "retrieved_chars", "granularity_switches", "rolled_back_generations",
                 "reason_anomalies", "reason_order_measured", "reason_first",
+                "accepted_standard_search_calls", "accepted_compatible_search_calls",
+                "requested_subqueries_in_accepted_calls", "pair_structure_errors",
+                "semantic_query_errors", "queries_without_new_text",
+                "repeated_error_repairs", "repeated_error_predict_only",
+                "unrecoverable_argument_errors",
             ):
                 values = [r["counts"][field] for r in rows if field in r.get("counts", {})]
                 summary[-1][field] = sum(values) if values else None
@@ -264,7 +269,8 @@ def evaluate_rows(results, label_data, options):
                     summary[-1]["cites_" + field + "_n"] = sum(c[field] for c in citations)
             triggers = [r["submit_trigger"] for r in submitted if "submit_trigger" in r]
             summary[-1]["submit_trigger_measured_n"] = len(triggers)
-            trigger_names = ("model", "context_replan", "round_limit", "graph_budget", "no_available_query")
+            trigger_names = ("model", "context_replan", "round_limit", "graph_budget", "no_available_query",
+                             "repeated_invalid_action")
             if "target_only" in modes:
                 trigger_names += ("target_only",)
             for trigger in trigger_names:
