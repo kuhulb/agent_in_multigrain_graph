@@ -40,7 +40,7 @@ def evaluate_rows(results, label_data, options):
     modes = options["modes"]
     repeats = options["repeat_ids"]
     v40 = options.get("algorithm") in (
-        "multigrain-agent-v4.0", "multigrain-agent-v4.1", "multigrain-agent-v4.2", "multigrain-agent-v4.5",
+        "multigrain-agent-v4.0", "multigrain-agent-v4.1", "multigrain-agent-v4.2", "multigrain-agent-v4.5", "multigrain-agent-v4.5.1",
     )
     if any(len(x) != len(set(x)) or not x for x in (targets, modes, repeats)):
         raise ValueError("Nonempty unique plan fields required")

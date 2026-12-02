@@ -2,13 +2,14 @@
 from pathlib import Path
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+from multigrain.infra.paths import project_path
 from multigrain.infra.files import file_hash, read_json, write_json
 
 
 def main():
     import torch
     from safetensors.torch import save_file
-    root=Path(__file__).resolve().parents[1];folder=root/'assets/models/bge-m3'
+    root=Path(__file__).resolve().parents[1];folder=project_path(root,'workspace/models/bge-m3')
     source=folder/'pytorch_model.bin';target=folder/'model.safetensors';record=folder/'safetensors_conversion.json'
     if record.exists()and target.exists()and read_json(record)['target_sha256']==file_hash(target):
         print('BGE_SAFETENSORS_ALREADY_READY');return

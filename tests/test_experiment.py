@@ -1545,6 +1545,8 @@ def test_v40_mocked_http_end_to_end_and_exports(data, config, tmp_path, monkeypa
     folder = tmp_path / "runs/mock_v40"
     manifest = read_json(folder / "manifest.json")
     assert manifest["retrieval"]["mode"] == retrieval_mode
+    assert manifest["ppr_cache_scope"]["partition_by"] == ["retrieval_method", "experiment_mode", "repeat_id"]
+    assert manifest["ppr_cache_scope"]["enabled"] == (retrieval_mode == "semantic_ppr")
     groups = manifest["mode_namespaces"]
     first = {}
     feedback = {}
@@ -1599,6 +1601,11 @@ def test_v40_mocked_http_end_to_end_and_exports(data, config, tmp_path, monkeypa
     timing_events = [json.loads(line) for line in (folder / "exports/timing.jsonl").read_text().splitlines()]
     assert sum(r["kind"] == "sample" for r in timing_events) == 12
     assert all(r["seconds"] is not None for r in timing_events)
+    runs = [row for row in timing_events if row["kind"] == "session"]
+    assert [r["resumed"] for r in runs] == [False, True]
+    assert {r["ppr_cache_initial_state"] for r in runs} == {
+        "cold" if retrieval_mode == "semantic_ppr" else "disabled"
+    }
 
     assert all(r["status"] == "submitted" and r["reason"] for r in result["normalized_rows"])
     exported = [json.loads(line) for line in (folder / "exports/requests.jsonl").read_text(encoding="utf-8").splitlines()]

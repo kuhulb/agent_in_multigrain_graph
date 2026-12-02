@@ -9,10 +9,11 @@ import time
 
 from multigrain.infra.errors import ConfigFailure
 from multigrain.infra.files import _SECRET_VALUES, digest, dumps, redact
+from multigrain.infra.paths import PROJECT_ROOT, project_path
 from multigrain.version import AGENT_ALGORITHM, ALGORITHM
 
 
-REMOTE_API_PATH = Path(__file__).resolve().parents[2] / "private/remote_api.env"
+REMOTE_API_PATH = PROJECT_ROOT / "workspace/private/remote_api.env"
 
 
 def load_env(path, model_stage=None):
@@ -74,11 +75,12 @@ def load_env(path, model_stage=None):
 def load_remote_model(c, prefix, *, public_parameters=False, project_root=None):
     from dotenv import dotenv_values
 
-    profile_path = Path(project_root) / "private/remote_api.env" if project_root else REMOTE_API_PATH
+    root = Path(project_root) if project_root else PROJECT_ROOT
+    profile_path = project_path(root, "workspace/private/remote_api.env" if project_root else REMOTE_API_PATH)
     if not profile_path.is_file():
-        raise ConfigFailure("Create private/remote_api.env from configs/remote_api.env.example")
+        raise ConfigFailure("Create workspace/private/remote_api.env from configs/remote_api.env.example")
     if profile_path.is_symlink() or profile_path.stat().st_mode & 0o077:
-        raise ConfigFailure("private/remote_api.env must be a regular private file (chmod 600)")
+        raise ConfigFailure("Private API profile must be a regular private file (chmod 600)")
     profile = dict(dotenv_values(profile_path, interpolate=False))
     section = prefix + "_API_"
     private = {k[len(section) :]: v for k, v in profile.items() if k.startswith(section) and v}
@@ -174,7 +176,10 @@ def load_remote_model(c, prefix, *, public_parameters=False, project_root=None):
         if value:
             path = Path(value).expanduser()
             if not path.is_absolute():
-                path = profile_path.parent.parent / path
+                profile_base = profile_path.parent.parent
+                if profile_base == root / "workspace":
+                    profile_base = root
+                path = project_path(profile_base, path)
             hidden[prefix + "_" + field] = str(path)
             _SECRET_VALUES.add(str(path))
     if not public_parameters:
@@ -228,10 +233,7 @@ def config_path(c, key, default=""):
     value = c.get(key, "") or default
     if not value:
         raise ValueError(f"{key} is required")
-    p = Path(value).expanduser()
-    # Preserve venv interpreter symlinks: resolving bin/python changes sys.prefix
-    # to the base interpreter and silently drops the venv's dependencies.
-    return Path(os.path.abspath(p if p.is_absolute() else Path(c["_base"]) / p))
+    return project_path(c["_base"], value, project_root=c.get("_project_root"))
 
 
 def stage_fingerprint(c, stage):

@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 @pytest.fixture
 def project_fixture(data, tmp_path):
-    graph = tmp_path / "graph_builds/cora_graph_v1"
+    graph = tmp_path / "workspace/graphs/cora_graph_v1"
     (graph / "artifacts").mkdir(parents=True)
     (graph / "embeddings").mkdir()
     parts, files = [], []
@@ -43,7 +43,10 @@ def project_fixture(data, tmp_path):
         "schema_version": 3, "status": "ready", "source_graph_sha256": "test",
         "artifacts": [{"path": name, "sha256": file_hash(graph / name)} for name in files],
     }))
-    run = tmp_path / "experiments" / "fixture"
+    plan = tmp_path / "workspace/reports/v40_val_full/cora_val_full_plan.json"
+    plan.parent.mkdir(parents=True)
+    plan.write_text(json.dumps({"size": 1}))
+    run = tmp_path / "workspace/experiments" / "fixture"
     store = Store(run / "experiment.sqlite")
     labels = {"targets": [{"fine_id": 0, "truth": "a"}],
               "classes": [{"class_id": "a", "name": "A"}]}
@@ -93,6 +96,8 @@ def test_notebook_code_cells_execute_safely_on_offline_fixture(
         if "EXPERIMENT = None" in source:
             namespace["EXPERIMENT"] = "fixture"
     assert expected in namespace
+    if expected == "plan":
+        assert namespace[expected]["planned_samples_or_limit"] == 3
     if expected == "result":
         result = namespace[expected]
         assert result["tables"]["performance"][0]["accuracy"] == 1

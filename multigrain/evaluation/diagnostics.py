@@ -112,14 +112,14 @@ def compare_runs(before, after):
 def compare_retrieval(cfg, *, target_id=None, center=None, operation="search_neighbors", k=None,
                       semantic_weight=None, history=None):
     if history is not None:
-        if history.get("algorithm") != "multigrain-agent-v4.5" or not history.get("graph_manifest_sha256"):
+        if history.get("algorithm") not in ("multigrain-agent-v4.5", "multigrain-agent-v4.5.1") or not history.get("graph_manifest_sha256"):
             return {"comparable": False, "reason": "Historical trace cannot verify a complete candidate pool"}
         target_id, center, operation, k = (history.get(key) for key in (
             "target_id", "center_id", "operation", "requested_k",
         ))
         if not history.get("execution_attempts"):
             return {"comparable": False, "reason": "The source did not execute"}
-    graph = load_search_data(cfg.base / cfg.dataset.graph)
+    graph = load_search_data(cfg.path(cfg.dataset.graph))
     if history is not None and graph["manifest_hash"] != history["graph_manifest_sha256"]:
         return {"comparable": False, "reason": "Graph/embedding manifest does not match the trace"}
     if type(target_id) is not int or not 0 <= target_id < len(graph["fine_texts"]):

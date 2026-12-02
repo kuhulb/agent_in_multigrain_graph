@@ -40,7 +40,7 @@ def test_typed_overrides_replace_lists_and_snapshot_includes_python_edits(tmp_pa
     plan = edited.engine()
     assert plan["_public_snapshot"]["retrieval"]["semantic_weight"] == 0.25
     assert plan["AGENT_RETRIEVAL_SEMANTIC_WEIGHT"] == "0.25"
-    assert plan["AGENT_GRAPH_BUILD_DIR"] == "graph_builds/cora_graph_v1"
+    assert plan["AGENT_GRAPH_BUILD_DIR"] == "workspace/graphs/cora_graph_v1"
     assert plan["_base"] == str(tmp_path)
     assert edited.with_overrides({"retrieval": {"semantic_weight": 1}}).retrieval.structural_weight == 0
 

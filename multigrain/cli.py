@@ -9,11 +9,10 @@ from multigrain.infra.concurrency import StageBusy
 from multigrain.infra.errors import ConfigFailure, RetryLater
 
 
-def add_options(parser, action, legacy=False):
+def add_options(parser, action):
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--config", help="Path to a public YAML configuration")
     inputs.add_argument("--env", help="Import a legacy public experiment env")
-    parser.set_defaults(legacy=legacy)
     parser.add_argument("--project-root", help="Base for paths in public YAML")
     if action in ("infer", "preview"):
         parser.add_argument("--experiment-id")
@@ -42,9 +41,7 @@ def add_options(parser, action, legacy=False):
 
 
 def dispatch(args):
-    source = args.config or args.env
-    if source is None:
-        source = "experiment.env" if args.legacy else "configs/cora.yaml"
+    source = args.config or args.env or "configs/cora.yaml"
     cfg = api.load_config(source, project_root=args.project_root)
     action = args.action
     if action in ("infer", "preview"):
@@ -89,7 +86,7 @@ def main(argv=None, *, legacy_action=None):
     if legacy_action:
         parser = argparse.ArgumentParser()
         parser.set_defaults(action=legacy_action)
-        add_options(parser, legacy_action, legacy=True)
+        add_options(parser, legacy_action)
     else:
         parser = argparse.ArgumentParser(prog="python -m multigrain")
         choices = parser.add_subparsers(dest="action", required=True)

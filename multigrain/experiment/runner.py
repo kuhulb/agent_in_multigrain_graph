@@ -53,7 +53,7 @@ from multigrain.infra.config import (
 )
 from multigrain.infra.errors import ConfigFailure
 from multigrain.infra.files import digest, ordered_json, read_json, redact, write_json
-from multigrain.infra.llm import api_runtime, request_model
+from multigrain.infra.llm import api_runtime, local_deployment, request_model
 from multigrain.infra.storage import Store
 from multigrain.infra.timing import (
     NANOSECONDS, SCHEMA_VERSION, Interval, activate, phase, run_session, sample_session,
@@ -97,7 +97,22 @@ def verify_tool_capability(store, c, classes, schemas, counter):
             requested,
             [("predict", {"prediction": class_id, "reason": "Validate the prediction interface."})],
         ]
-        messages = [{"role": "system", "content": "Validate native tool calls. Follow each user instruction."}]
+        # The probe tests wire syntax, so provide an explicit example of the required nesting.
+        if len(centers) > 1:
+            system = (
+                "Validate native tool calls. Copy each JSON argument object exactly. "
+                'For a batch of two centers, search contains two pairs, e.g. {"search":[["C:8",2],'
+                '["C:9",3]],"reason":"Example."}. The first element of search is one pair, '
+                "whose first element is a node ID. Do not add any array wrapper. "
+                "When asked for multiple calls, emit each native call separately in the same response."
+            )
+        else:
+            system = (
+                "Validate native tool calls. Copy each supplied JSON argument object verbatim. "
+                "For search, the outer list contains node-and-k pairs directly. "
+                "Do not introduce extra square brackets."
+            )
+        messages = [{"role": "system", "content": system}]
         for step, expected in enumerate(stages, 1):
             disclosed = prediction_only(tools) if step == 2 else tools
             instruction = "\n".join(
@@ -171,7 +186,12 @@ def run_tasks(store, plan, data, c, classes, schemas, counter, *, session=None):
     queue = {key: 0.0 for key in plan if statuses[key] in eligible}
     cycles = {}
     retrieval_settings = RetrievalSettings.from_config(c)
-    ppr_cache = PPRCache(data) if retrieval_settings.mode == "semantic_ppr" else None
+    # Create caches before dispatch so threads never race to create the same group.
+    method = retrieval_settings.mode
+    groups = {tuple(key.split(":", 2)[:2]) for key in queue}
+    ppr_caches = {
+        (method, mode, repeat): PPRCache(data) for repeat, mode in groups
+    } if method == "semantic_ppr" else {}
     for key in queue:
         if statuses[key] == "retry_pending":
             queue[key] = store.task(key).get("next_retry_at", 0)
@@ -186,7 +206,9 @@ def run_tasks(store, plan, data, c, classes, schemas, counter, *, session=None):
                 connection, key, interval=interval, session=session, queue_ns=enqueued,
             ) if session else nullcontext({})
             with sample as timing:
-                mode = connection.task(key)["mode"]
+                task = connection.task(key)
+                mode = task["mode"]
+                ppr_cache = ppr_caches.get((method, mode, str(task["repeat_id"])))
                 retrieval = Retrieval(data, retrieval_settings, ppr_cache)
                 result = run_sample_turns(
                     connection, key, data, c, classes, schemas[mode], counter, retrieval=retrieval,
@@ -226,9 +248,26 @@ def run_tasks(store, plan, data, c, classes, schemas, counter, *, session=None):
 
 def cache_isolation(c):
     """Verify isolation or record the explicit opt-in to a shared-cache experiment."""
+    allow_shared = boolean(c, "AGENT_ALLOW_SHARED_CACHE", False)
+    if c.get("AGENT_MODEL_MODE", "local") == "local":
+        import httpx
+
+        try:
+            model = local_deployment(c, "AGENT")
+        except (httpx.HTTPError, OSError) as error:
+            raise ConfigFailure("Local model service is unavailable. Start the loopback model service.") from error
+        c["_local_agent_model"] = model
+        if model.get("prefix_cache") is False:
+            return {"mechanism": "local_cache_disabled", "evidence": "local /models metadata"}
+        if model.get("prefix_cache") is True and model.get("cache_isolation") == "user_id":
+            return {"mechanism": "local_user_id", "requested_namespace_field": "user_id",
+                    "evidence": "local /models metadata", "cache_slots": model.get("cache_slots")}
+        if not allow_shared:
+            raise ConfigFailure("Local service has not declared KV cache isolation on /models")
+        return {"mechanism": "shared_cache", "backend": "local", "strict_isolation_verified": False,
+                "exploratory": True, "cross_mode_cache_and_latency_may_be_affected": True}
     if c.get("AGENT_MODEL_MODE") != "api" or not c.get("_remote_identity"):
         raise ConfigFailure("No verified cache isolation backend for this Stage 2 deployment.")
-    allow_shared = boolean(c, "AGENT_ALLOW_SHARED_CACHE", False)
 
     def shared(report=None):
         if not allow_shared:
@@ -318,12 +357,6 @@ def run(c, *, capability_only=False):
     repeats = [int(x) for x in csv_values(c, "AGENT_REPEAT_IDS", "0")]
     if not repeats:
         raise ConfigFailure("At least one repeat is required.")
-    isolation = cache_isolation(c)
-    if isolation["mechanism"] == "shared_cache":
-        print(
-            "WARNING: exploratory shared-cache run. Cross-mode cache reuse may affect token costs and latency.",
-            flush=True,
-        )
     folder = config_path(c, "EXPERIMENT_ROOT") / c["EXPERIMENT_ID"]
     fingerprint = stage_fingerprint(c, "agent")
     db_path = folder / "experiment.sqlite"
@@ -332,9 +365,16 @@ def run(c, *, capability_only=False):
             existing = db.execute("SELECT value FROM meta WHERE key='config'").fetchone()
             if existing is not None and json.loads(existing[0]) != fingerprint:
                 raise ConfigFailure("Experiment identity changed. Choose a new experiment ID.")
+    isolation = cache_isolation(c)
+    if isolation["mechanism"] == "shared_cache":
+        print(
+            "WARNING: exploratory shared-cache run. Cross-mode cache reuse may affect token costs and latency.",
+            flush=True,
+        )
     with process_lock(folder), ExitStack() as cleanup:
         store = Store(folder / "experiment.sqlite")
         cleanup.callback(store.db.close)
+        resuming = store.meta("config") is not None
         store.pin("config", fingerprint)
         store.pin("agent_protocol", AGENT_ALGORITHM)
         store.pin("cache_isolation", isolation)
@@ -345,6 +385,12 @@ def run(c, *, capability_only=False):
             store, interval=run_interval, modes=modes, workers=worker_count(c, "AGENT"),
             capability_only=capability_only,
         ))
+        ppr_cache_policy = {
+            "enabled": retrieval.mode == "semantic_ppr", "process_local": True,
+            "partition_by": ["retrieval_method", "experiment_mode", "repeat_id"],
+            "initial_state": "cold" if retrieval.mode == "semantic_ppr" else "disabled",
+        }
+        session.update(ppr_cache_initial_state=ppr_cache_policy["initial_state"], resumed=resuming)
         namespace = store.meta("run_namespace") or uuid.uuid4().hex
         store.pin("run_namespace", namespace)
         c["_cache_namespaces"] = {mode: f"v40_{namespace}_{mode}" for mode in modes}
@@ -414,7 +460,7 @@ def run(c, *, capability_only=False):
                 "normalization_version": NORMALIZATION_VERSION,
                 "query_protocol_version": QUERY_PROTOCOL_VERSION,
                 "timing_schema_version": SCHEMA_VERSION,
-                "ppr_cache_scope": "one run dispatch; shared across modes; cold at each start",
+                "ppr_cache_scope": ppr_cache_policy,
                 "python_version": __import__("platform").python_version(),
                 "renderer_version": "v4.0",
                 "dynamic_disclosure_version": "v4.0",

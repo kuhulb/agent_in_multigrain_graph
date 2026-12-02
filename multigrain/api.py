@@ -28,14 +28,14 @@ def _config(config, overrides=None):
 def preview_experiment(config=None):
     cfg = _config(config)
     plan = cfg.dataset.target_plan
-    targets = read_json(cfg.base / plan)["size"] if plan else cfg.experiment.target_limit
+    targets = read_json(cfg.path(plan))["size"] if plan else cfg.experiment.target_limit
     samples = targets * len(cfg.experiment.modes) * len(cfg.experiment.repeat_ids)
     # Upper estimate for a single launch from scratch. Each round can have one repair generation.
     attempts = cfg.model["agent"]["max_http_attempts"]
     retries = cfg.runtime["max_recovery_cycles_per_launch"]
     return {
         "run_id": cfg.experiment.run_id,
-        "folder": str(cfg.base / cfg.runtime["experiment_root"] / cfg.experiment.run_id),
+        "folder": str(cfg.path(cfg.runtime["experiment_root"]) / cfg.experiment.run_id),
         "target_count_or_limit": targets, "modes": cfg.experiment.modes, "planned_samples_or_limit": samples,
         "estimated_http_attempt_ceiling": (
             samples * cfg.search.max_model_rounds * 2 + len(cfg.experiment.modes) * 2
@@ -62,7 +62,7 @@ def run_experiment(config=None, *, overrides=None, authorize=False, capability_o
     from multigrain.experiment.runner import run
 
     c = cfg.engine("AGENT")
-    folder = cfg.base / cfg.runtime["experiment_root"] / cfg.experiment.run_id
+    folder = cfg.path(cfg.runtime["experiment_root"]) / cfg.experiment.run_id
     cycles = cfg.runtime["max_recovery_cycles_per_launch"]
     for cycle in range(cycles):
         try:
@@ -78,11 +78,11 @@ def experiment_folder(experiment=None, config=None):
     value = experiment or cfg.evaluation["experiment_dir"]
     if value:
         path = Path(value).expanduser()
-        if path.is_absolute() or len(path.parts) > 1 or (cfg.base / path / "manifest.json").is_file():
-            return (cfg.base / path).resolve() if not path.is_absolute() else path.resolve()
+        if path.is_absolute() or len(path.parts) > 1 or (cfg.path(path) / "manifest.json").is_file():
+            return cfg.path(path)
         if not ID_PATTERN.fullmatch(str(value)):
             raise ConfigFailure("Invalid experiment ID")
-    return (cfg.base / cfg.runtime["experiment_root"] / (value or cfg.experiment.run_id)).resolve()
+    return cfg.path(cfg.runtime["experiment_root"]) / (value or cfg.experiment.run_id)
 
 
 def evaluate_experiment(experiment=None, *, config=None, **options):
@@ -113,7 +113,7 @@ def inspect_graph(config=None, *, community=None):
     from multigrain.graph.artifacts import load_search_data
 
     cfg = _config(config)
-    folder = cfg.base / cfg.dataset.graph
+    folder = cfg.path(cfg.dataset.graph)
     graph = load_search_data(folder)
     member_lists = graph["members"]
     result = {"folder": str(folder), "manifest_sha256": graph["manifest_hash"],

@@ -1,4 +1,4 @@
-# V4.5 项目架构
+# V4.5.1 项目架构
 
 ```text
 multigrain/
@@ -27,6 +27,6 @@ tests/                 单元、集成、历史回归和计时测试
 | 用量、持久化和时间边界 | `multigrain/infra/llm.py`、`storage.py`、`timing.py` |
 | 成本与离线诊断 | `multigrain/evaluation/costs.py`、`diagnostics.py` |
 
-Stage 1 与 Stage 2 通过 ready 图衔接。PPR 只接受图、固定目标及合法候选，在任务内按需复用，在单次调度中按图、粒度、重启节点及配置共享冷启动缓存。Agent 循环把可见状态和工具事件一起提交。已交付关系字典中存在来源键即完成，合法空池保存空列表。试打包访问克隆状态。评估在只读 SQLite 快照上计算，产物写入独立评估目录。
+Stage 1 与 Stage 2 通过 ready 图衔接。PPR 只接受图、固定目标及合法候选，在任务内按需复用，每次调度独立冷启动，PPR 向量按检索方法、实验模式和重复编号隔离，组内按图、粒度、重启节点及数值设置复用。Agent 循环把可见状态和工具事件一起提交。已交付关系字典中存在来源键即完成，合法空池保存空列表。试打包访问克隆状态。评估在只读 SQLite 快照上计算，产物写入独立评估目录。
 
 旧 `main.py`、`build_coarse_graph.py` 和 `evaluate.py` 为薄 CLI 转发。旧 `experiment_io.py` 与 `retrieval.py` 的实现已迁入包。V4.2 基线为 `eec5c35`，纯迁移为 `91bf1ce`，规则变更为 `4356821`。

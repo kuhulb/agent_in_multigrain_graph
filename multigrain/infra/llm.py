@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from threading import Condition
+from urllib.parse import urlsplit
 import contextlib
 import json
 import math
@@ -126,52 +127,57 @@ def thinking_params(c, prefix):
     raise ConfigFailure(f"Unsupported {prefix} thinking control")
 
 
-def verify_deployment(store, c, prefix):
+def local_deployment(c, prefix):
+    """Read and validate model metadata from a loopback service without making a completion."""
     import httpx
 
-    base, headers = model_connection(c, prefix)
-    if headers:
-        identity = {"mode": "api", "profile_sha256": c["_remote_identity"]}
-        store.pin(prefix + "_deployment", identity)
-        return identity  # Relays can expose completions without a model-list endpoint.
-    for attempt in range(integer(c, prefix + "_MAX_HTTP_ATTEMPTS", 5, 1)):
-        try:
-            response = httpx.get(
-                base + "/models",
-                timeout=20,
-                headers=headers,
-                follow_redirects=False,
-                trust_env=not bool(headers),
-            )
-            response.raise_for_status()
-            break
-        except httpx.HTTPError as e:
-            store.failure(
-                owner="capability:" + prefix,
-                code="DEPLOYMENT_UNAVAILABLE",
-                message=str(e),
-                exposed=False,
-            )
-            if attempt + 1 == integer(c, prefix + "_MAX_HTTP_ATTEMPTS", 5, 1):
-                raise RetryLater("Deployment metadata unavailable") from e
-            time.sleep(min(2**attempt, integer(c, "RETRY_MAX_WAIT_SECONDS", 60, 1)))
-    models = response.json()["data"]
-    model = next((x for x in models if x["id"] == c[prefix + "_LLM_MODEL"]), None)
+    base = c.get(prefix + "_LLM_BASE_URL", "").rstrip("/")
+    url = urlsplit(base)
+    if (url.scheme not in ("http", "https") or url.hostname not in ("127.0.0.1", "::1", "localhost")
+            or url.username or url.password or url.query or url.fragment):
+        raise ConfigFailure("Local model service requires a loopback URL")
+    response = httpx.get(base + "/models", timeout=20, follow_redirects=False, trust_env=False)
+    response.raise_for_status()
+    try:
+        model = next((row for row in response.json()["data"] if row["id"] == c[prefix + "_LLM_MODEL"]), None)
+    except (ValueError, KeyError, TypeError):
+        raise ConfigFailure("Local /models returned invalid deployment metadata") from None
     if model is None:
         raise ConfigFailure("Configured model is not served")
-    if model.get("revision") and model["revision"] != c[prefix + "_MODEL_REVISION"]:
+    if model.get("revision") and model["revision"] != c.get(prefix + "_MODEL_REVISION"):
         raise ConfigFailure("Model weight revision mismatch")
     if model.get("thinking") is True and not boolean(c, prefix + "_ENABLE_THINKING"):
         raise ConfigFailure("Thinking is enabled by deployment")
-    if (
-        prefix == "AGENT"
-        and model.get("context_window")
-        and model["context_window"] != integer(c, "AGENT_CONTEXT_WINDOW_TOKENS", minimum=1)
-    ):
+    if (prefix == "AGENT" and model.get("context_window") and model["context_window"]
+            != integer(c, "AGENT_CONTEXT_WINDOW_TOKENS", minimum=1)):
         raise ConfigFailure("Declared context does not match deployment")
-    identity = {
-        k: model.get(k) for k in ("id", "revision", "engine", "dtype", "thinking", "context_window")
-    }
+    return model
+
+
+def verify_deployment(store, c, prefix):
+    import httpx
+
+    if c.get(prefix + "_MODEL_MODE", "local") == "api":
+        model_connection(c, prefix)
+        identity = {"mode": "api", "profile_sha256": c["_remote_identity"]}
+        store.pin(prefix + "_deployment", identity)
+        return identity
+    model = c.get("_local_agent_model") if prefix == "AGENT" else None
+    if model is None:
+        for attempt in range(integer(c, prefix + "_MAX_HTTP_ATTEMPTS", 5, 1)):
+            try:
+                model = local_deployment(c, prefix)
+                break
+            except httpx.HTTPError as error:
+                store.failure(owner="capability:" + prefix, code="DEPLOYMENT_UNAVAILABLE",
+                              message=str(error), exposed=False)
+                if attempt + 1 == integer(c, prefix + "_MAX_HTTP_ATTEMPTS", 5, 1):
+                    raise RetryLater("Deployment metadata unavailable") from error
+                time.sleep(min(2**attempt, integer(c, "RETRY_MAX_WAIT_SECONDS", 60, 1)))
+    fields = ("id", "revision", "engine", "dtype", "thinking", "context_window")
+    if prefix == "AGENT":
+        fields += ("prefix_cache", "cache_isolation", "cache_slots")
+    identity = {name: model.get(name) for name in fields}
     store.pin(prefix + "_deployment", identity)
     return identity
 

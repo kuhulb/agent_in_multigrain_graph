@@ -19,7 +19,7 @@ from multigrain.infra.yaml_config import REPOSITORY_ROOT
 def _locations(config):
     run_id = config.experiment.run_id
     launch = config.base / "workspace/config/launches"
-    result = config.base / config.runtime["experiment_root"] / run_id
+    result = config.path(config.runtime["experiment_root"]) / run_id
     return result, launch / f"{run_id}.json"
 
 

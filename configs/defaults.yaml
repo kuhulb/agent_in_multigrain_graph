@@ -23,7 +23,7 @@ build:
     chunk_rows: 64  # 每个嵌入文件的目标行数
     l2_normalize: true  # 沿用 L2 归一化
 experiment:
-  run_id: cora_v45_semantic_ppr  # 新实验使用新 ID
+  run_id: cora_v451_semantic_ppr  # 新实验使用新 ID
   modes: [fine_only, coarse_only, multi]  # 列表整体覆盖，保持原三种图空间
   repeat_ids: [0]  # 独立重复编号
   mode_order: rotate  # 按固定清单轮换执行顺序

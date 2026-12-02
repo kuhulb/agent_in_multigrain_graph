@@ -5,11 +5,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sys
 import time
 import urllib.request
 import urllib.parse
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from multigrain.infra.paths import project_path
 
 
 def get(url):
@@ -92,5 +95,5 @@ def download(repo, name, destination):
 
 
 if __name__ == "__main__":
-    download("Qwen/Qwen3-4B-Instruct-2507", "qwen3", ROOT / "assets/models/Qwen3-4B-Instruct-2507")
-    download("BAAI/bge-m3", "bge-m3", ROOT / "assets/models/bge-m3")
+    download("Qwen/Qwen3-4B-Instruct-2507", "qwen3", project_path(ROOT, "workspace/models/Qwen3-4B-Instruct-2507"))
+    download("BAAI/bge-m3", "bge-m3", project_path(ROOT, "workspace/models/bge-m3"))

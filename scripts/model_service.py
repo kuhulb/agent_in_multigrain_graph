@@ -4,18 +4,22 @@ import argparse
 import json
 import os
 from pathlib import Path
+import sys
 import signal
 import subprocess
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from multigrain.infra.paths import project_path
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("action", choices=["start", "stop", "status"])
     args = p.parse_args()
-    pidfile = ROOT / "run/model_server.pid"
+    pidfile = project_path(ROOT, "workspace/runtime/run/model_server.pid")
+    logfile = project_path(ROOT, "workspace/runtime/logs/model_server.log")
     script = ROOT / "scripts/serve_model.py"
     if args.action == "stop":
         if pidfile.exists():
@@ -41,20 +45,20 @@ def main():
                     {
                         "pid": pid,
                         "status": "still_starting",
-                        "log": str(ROOT / "logs/model_server.log"),
+                        "log": str(logfile),
                     }
                 )
             )
             return
-    for name in ["run", "logs"]:
-        (ROOT / name).mkdir(exist_ok=True)
-    with open(ROOT / "logs/model_server.log", "ab") as log:
+    for path in (pidfile, logfile):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    with logfile.open("ab") as log:
         proc = subprocess.Popen(
             [
                 str(ROOT / ".venv/bin/python"),
                 str(script),
                 "--model",
-                str(ROOT / "assets/models/Qwen3-4B-Instruct-2507"),
+                str(project_path(ROOT, "workspace/models/Qwen3-4B-Instruct-2507")),
             ],
             cwd=ROOT,
             stdin=subprocess.DEVNULL,
@@ -64,7 +68,7 @@ def main():
             env=dict(os.environ, HF_HOME=str(ROOT / ".cache/huggingface"), PYTHONUNBUFFERED="1"),
         )
     pidfile.write_text(str(proc.pid))
-    print(json.dumps({"pid": proc.pid, "log": str(ROOT / "logs/model_server.log")}))
+    print(json.dumps({"pid": proc.pid, "log": str(logfile)}))
 
 
 if __name__ == "__main__":

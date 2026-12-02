@@ -13,6 +13,17 @@ import time
 import uuid
 
 
+def reusable_prefix(previous_ids, ids, previous_namespace, namespace):
+    if previous_namespace != namespace or not ids:
+        return 0
+    common = 0
+    for earlier, incoming in zip(previous_ids, ids):
+        if earlier != incoming:
+            break
+        common += 1
+    return min(common, len(ids) - 1)
+
+
 def main():
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
@@ -40,7 +51,7 @@ def main():
     ).eval()
     revision = json.loads((Path(args.model) / "source_manifest.json").read_text())["revision"]
     lock = threading.Lock()
-    cache = {"ids": [], "past": None}
+    cache = {"ids": [], "past": None, "namespace": None}
     identity = {
         "id": "Qwen3-4B-Instruct-2507",
         "revision": revision,
@@ -49,6 +60,8 @@ def main():
         "engine": "transformers-p100",
         "dtype": "nf4-double-quant/compute-float16",
         "prefix_cache": True,
+        "cache_isolation": "user_id",
+        "cache_slots": 1,
         "prefill_chunk": 256,
     }
 
@@ -79,17 +92,15 @@ def main():
         limit = int(body.get("max_tokens", 512))
         if len(ids) + limit > args.context:
             raise ValueError("Context limit exceeded")
-        common = 0
-        for a, b in zip(cache["ids"], ids):
-            if a != b:
-                break
-            common += 1
-        common = min(common, len(ids) - 1)
-        if cache["past"] is not None:
+        namespace = body.get("user_id")
+        if namespace is not None and not isinstance(namespace, str):
+            raise ValueError("Invalid user_id")
+        common = reusable_prefix(cache["ids"], ids, cache["namespace"], namespace) if cache["past"] is not None else 0
+        if common:
             cache["past"].crop(common)
-        past = cache["past"] if common else None
-        if not common:
+        else:
             cache["past"] = None
+        past = cache["past"]
         inputs = torch.tensor([ids], device="cuda", dtype=torch.long)
         with torch.inference_mode():
             for start in range(common, len(ids), 256):
@@ -134,7 +145,7 @@ def main():
                 )
                 past = output.past_key_values
                 fed.append(token)
-        cache.update(ids=ids + fed, past=past)
+        cache.update(ids=ids + fed, past=past, namespace=namespace)
         text = prefix + tokenizer.decode(generated, skip_special_tokens=False)
         if tokenizer.eos_token and text.endswith(tokenizer.eos_token):
             text = text[: -len(tokenizer.eos_token)]
@@ -198,7 +209,7 @@ def main():
             if self.path=='/admin/clear_cache':
                 import gc
                 with lock:
-                    cache.update(ids=[],past=None);gc.collect();torch.cuda.empty_cache()
+                    cache.update(ids=[],past=None,namespace=None);gc.collect();torch.cuda.empty_cache()
                 self.send(200,{'cleared':True});return
             if self.path != "/v1/chat/completions":
                 self.send(404, {"error": "Unknown endpoint"})

@@ -13,9 +13,10 @@ import yaml
 from multigrain.infra.config import load_env, load_remote_model
 from multigrain.infra.config_keys import ENV_KEYS
 from multigrain.infra.errors import ConfigFailure
+from multigrain.infra.paths import PROJECT_ROOT, project_path
 from multigrain.retrieval.settings import RetrievalSettings
 
-REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+REPOSITORY_ROOT = PROJECT_ROOT
 DEFAULTS_PATH = REPOSITORY_ROOT / "configs/defaults.yaml"
 MODES = {"fine_only", "coarse_only", "multi"}
 OLD_METHODS = {"legacy": "semantic", "target_semantic": "semantic", "target_ppr": "semantic_ppr"}
@@ -310,6 +311,9 @@ class ExperimentConfig:
                 or any(len(v) != len(set(v)) for v in (self.evaluation["modes"], self.evaluation["repeat_ids"]))):
             raise ConfigFailure("Invalid evaluation mode or repeat selection")
         return self
+
+    def path(self, value):
+        return project_path(self.base, value)
 
     def engine(self, stage=None):
         self.validate()

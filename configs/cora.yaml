@@ -1,15 +1,24 @@
-# 兼容现有服务器的物理布局。相对路径以项目根为准。
+# Cora 正式验证集配置。图和节点清单均为已有产物，运行前先执行 preview。
 dataset:
-  directory: data/cora
-  graph: graph_builds/cora_graph_v1
+  graph: workspace/graphs/cora_graph_v1
+  target_plan: workspace/reports/v40_val_full/cora_val_full_plan.json
+
 build:
-  output_root: graph_builds
   embedding:
-    path: assets/models/bge-m3
+    revision: 0c96e33dfdfdef248b64afefeffc9e4529cf9fe8249e721866b0aefe5acf8ebe
+
 model:
+  graph:
+    revision: 47667a0db79d9696554fc18534273b461e790a2e4c5332c944a970f98b599708
   agent:
-    tokenizer_path: assets/models/Qwen3-4B-Instruct-2507
+    mode: local  # 仓库自带 Qwen 服务，使用本地服务声明的 KV 缓存隔离
+    revision: 47667a0db79d9696554fc18534273b461e790a2e4c5332c944a970f98b599708
+
 experiment:
-  run_id: cora_v45_semantic_ppr
-runtime:
-  experiment_root: experiments
+  run_id: cora_val_full_v451_semantic_ppr
+  modes: [fine_only, coarse_only, multi]
+  repeat_ids: [0]
+
+retrieval:
+  method: semantic_ppr  # 纯语义对照设为 semantic，并使用新的 run_id
+  semantic_weight: 0.5
