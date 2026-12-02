@@ -18,7 +18,7 @@ import uuid
 
 VERSION = 3
 ALGORITHM = "multigrain-v3.1"
-AGENT_ALGORITHM = "multigrain-agent-v4.1"
+AGENT_ALGORITHM = "multigrain-agent-v4.2"
 TOKEN_FIELDS = (
     "input_tokens",
     "output_tokens",
@@ -496,7 +496,7 @@ class Store:
             db.execute("INSERT INTO failures VALUES(?,?)", (key, dumps(data)))
         return key
 
-    def commit_step(self, key, task, event, *, rejection=None):
+    def commit_step(self, key, task, event, *, rejection=None, failure=None):
         serialize = ordered_json if self.meta("agent_protocol") is not None else dumps
         with self.tx() as db:
             if event is not None:
@@ -507,6 +507,7 @@ class Store:
             if rejection is not None:
                 request_id, failure = rejection
                 db.execute("UPDATE requests SET rejected=1 WHERE id=?", (request_id,))
+            if failure is not None:
                 failure_id = uuid.uuid4().hex
                 failure = redact(dict(failure, failure_id=failure_id, time=time.time()))
                 db.execute("INSERT INTO failures VALUES(?,?)", (failure_id, dumps(failure)))
@@ -632,7 +633,7 @@ def result_for_task(db, key, task, include_trace=True):
                     counts["reason_anomalies"] += reason_issue(args) is not None
         result["first_action"] = state.get("first_action")
     protocol_row = db.execute("SELECT value FROM meta WHERE key='agent_protocol'").fetchone()
-    if protocol_row and json.loads(protocol_row[0]) == "multigrain-agent-v4.1":
+    if protocol_row and json.loads(protocol_row[0]) in ("multigrain-agent-v4.1", "multigrain-agent-v4.2"):
         protocol = {
             "accepted_standard_search_calls": 0, "accepted_compatible_search_calls": 0,
             "requested_subqueries_in_accepted_calls": 0, "pair_structure_errors": 0,

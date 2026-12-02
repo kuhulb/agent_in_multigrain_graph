@@ -17,6 +17,7 @@ from experiment_io import Store, request_model, usage_for, write_jsonl
 @pytest.fixture
 def config():
     return {
+        "AGENT_RETRIEVAL_MODE": "legacy",
         "AGENT_MAX_GRAPH_TOOL_CALLS": "6",
         "AGENT_MAX_MODEL_ROUNDS": "14",
         "AGENT_MAX_SEARCH_CALLS_PER_ROUND": "4",
@@ -1411,7 +1412,8 @@ def test_historical_target_only_is_read_only_and_new_mode_is_rejected(data, conf
     assert store.meta("commit_seq") == seq
 
 
-def test_v40_mocked_http_end_to_end_and_exports(data, config, tmp_path, monkeypatch):
+@pytest.mark.parametrize("retrieval_mode", ["legacy", "target_ppr"])
+def test_v40_mocked_http_end_to_end_and_exports(data, config, tmp_path, monkeypatch, retrieval_mode):
     import os
     from collections import Counter
     from contextlib import closing
@@ -1421,6 +1423,7 @@ def test_v40_mocked_http_end_to_end_and_exports(data, config, tmp_path, monkeypa
     from experiment_io import ConfigFailure, digest, ordered_json, read_json, write_json
 
     data["manifest_hash"] = "fixture-graph-artifact"
+    config["AGENT_RETRIEVAL_MODE"] = retrieval_mode
     data["fine_texts"][0] = "Name: Packable Trail Bottle\nDescription: Keeps water cold.\nRemaining budget: literal source text."
     data["fine_texts"][1] = "Name: Insulated Mug\nDescription: Stainless steel."
     data["coarse_texts"][0] = "Outdoor drinkware\nLids, flasks and bottles."
@@ -1513,6 +1516,7 @@ def test_v40_mocked_http_end_to_end_and_exports(data, config, tmp_path, monkeypa
     assert main.run(config) == 0
     folder = tmp_path / "runs/mock_v40"
     manifest = read_json(folder / "manifest.json")
+    assert manifest["retrieval"]["mode"] == retrieval_mode
     groups = manifest["mode_namespaces"]
     first = {}
     feedback = {}
@@ -1559,6 +1563,12 @@ def test_v40_mocked_http_end_to_end_and_exports(data, config, tmp_path, monkeypa
     assert all(r["status"] == "submitted" and r["reason"] for r in result["normalized_rows"])
     exported = [json.loads(line) for line in (folder / "exports/requests.jsonl").read_text(encoding="utf-8").splitlines()]
     assert len(exported) == len(captured)
+    assert all("PPR rank" not in r["payload_ordered_json"] for r in exported)
+    trajectory = [json.loads(line) for line in (folder / "exports/trajectory.jsonl")
+                  .read_text(encoding="utf-8").splitlines()]
+    traces = [trace for event in trajectory for trace in event.get("retrieval", [])]
+    assert traces and {trace["retrieval_mode"] for trace in traces} == {retrieval_mode}
+    assert any("ppr" in trace for trace in traces) == (retrieval_mode == "target_ppr")
     snapshots = {r["payload_ordered_json"] for r in exported}
     assert all(ordered_json({**json.loads(wire), "model": "<remote>"}) in snapshots for wire in first.values())
     assert manifest["evaluation_input_sha256"] == digest(read_json(folder / "evaluation_inputs.json"))
@@ -1585,7 +1595,7 @@ def test_v40_mocked_http_end_to_end_and_exports(data, config, tmp_path, monkeypa
     evaluation = next((second_folder / "evaluations").glob("*/*/eval_config.json"))
     assert read_json(evaluation)["cache_isolation"] == shared
     example_dir = os.environ.get("V40_ACCEPTANCE_OUTPUT")
-    if example_dir:
+    if example_dir and retrieval_mode == "legacy":
         out = Path(example_dir)
         out.mkdir(parents=True, exist_ok=True)
         for mode, wire in first.items():

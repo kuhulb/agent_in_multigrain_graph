@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from dataclasses import asdict
 import copy
 import csv
 import errno
@@ -18,6 +19,8 @@ import subprocess
 import time
 import uuid
 from threading import Lock
+
+from retrieval import PPRCache, Retrieval, RetrievalError, RetrievalSettings
 
 from experiment_io import (
     AGENT_ALGORITHM,
@@ -147,10 +150,12 @@ def tool_schemas(classes, c=None, *, mode):
             },
         }
 
-    description = (
-        f"Retrieve 1-hop neighbors of previously seen {subject}, ranked by cosine similarity "
-        "to the target node. "
+    rank_description = (
+        "relevance to the target node"
+        if RetrievalSettings.from_config(c).mode == "target_ppr"
+        else "cosine similarity to the target node"
     )
+    description = f"Retrieve 1-hop neighbors of previously seen {subject}, ranked by {rank_description}. "
     if mode == "multi":
         description += "F: denotes a fine-grained node and C: denotes a coarse-grained node. "
     description += (
@@ -171,7 +176,7 @@ def tool_schemas(classes, c=None, *, mode):
         tools.append(schema(
             "expand_community",
             "Retrieve fine-grained member nodes of previously seen coarse-grained nodes, ranked by "
-            "cosine similarity to the target node. Previously seen nodes are referenced by ID without "
+            f"{rank_description}. Previously seen nodes are referenced by ID without "
             "repeating their text. Repeated searches retrieve the next ranked members not yet returned for that node.",
             "search", search_schema(
                 "A list of [node ID, k] pairs. Use coarse-grained node IDs (C:) seen before this round. "
@@ -223,6 +228,9 @@ def load_search_data(folder):
     for node, community in enumerate(coarse["node_to_coarse"]):
         members[community].append(node)
     meta = read_json(folder / "embeddings/embedding_meta.json")
+    expected_revision = manifest.get("model_settings", {}).get("embedding_revision")
+    if expected_revision and meta.get("model_revision") != expected_revision:
+        raise ValueError("Embedding model revision does not match the graph manifest")
     vectors = {}
     for kind, count in [("fine", n), ("coarse", k)]:
         parts = sorted([x for x in meta["files"] if x["kind"] == kind], key=lambda x: x["start"])
@@ -232,15 +240,21 @@ def load_search_data(folder):
             if part["start"] != cursor:
                 raise ValueError("Noncontiguous embedding rows")
             arr = np.load(folder / part["path"], allow_pickle=False)
-            if list(arr.shape) != part["shape"] or not np.isfinite(arr).all():
-                raise ValueError("Invalid vector block")
+            if (
+                arr.ndim != 2 or arr.shape[1] == 0 or arr.shape[0] != part["end"] - cursor
+                or list(arr.shape) != part["shape"] or not np.issubdtype(arr.dtype, np.floating)
+                or not np.isfinite(arr).all()
+            ):
+                raise ValueError(f"Invalid {kind} vector block")
             arrays.append(arr)
             cursor = part["end"]
-        if cursor != count:
-            raise ValueError("Incomplete vectors")
+        if cursor != count or not arrays:
+            raise ValueError(f"Incomplete {kind} vectors")
         vectors[kind] = np.concatenate(arrays)
         if not np.allclose(np.linalg.norm(vectors[kind], axis=1), 1, atol=1e-4):
-            raise ValueError("Unnormalized vectors")
+            raise ValueError(f"Unnormalized {kind} vectors (including zero-norm rows)")
+    if vectors["fine"].shape[1] != vectors["coarse"].shape[1]:
+        raise ValueError("Fine and coarse embedding dimensions do not match")
     from build_coarse_graph import fine_text
 
     return {
@@ -702,7 +716,7 @@ def source_result(source, status, *, message=None, total=None, has_more=False, i
     }
 
 
-def query(data, state, start, call, args, c, step, used, limit=None):
+def query(data, state, start, call, args, c, step, used, retrieval, trace, limit=None):
     expand = call["name"] == "expand_community"
     field = "community" if expand else "center"
     src = args.get(field) if isinstance(args, dict) else None
@@ -734,17 +748,23 @@ def query(data, state, start, call, args, c, step, used, limit=None):
     rows = data["members"][node] if expand else data[level + "_adj"][node]
     progress, progress_key = source_progress(state, level, node, expand)
     candidates = source_nodes(data, state, level, node, expand)
+    result_level = "fine" if expand else level
+    trace.update(granularity=result_level, candidate_count=len(candidates))
     if not candidates and progress_key in progress:
         return source_result(src, "exhausted", total=len(rows)), [], []
     if not remaining(state, c)["graph_tool_calls"]:
         raise CallError("budget_exhausted", "Search budget exhausted.")
 
-    result_level = "fine" if expand else level
     visible = state["seen_fine" if result_level == "fine" else "seen_coarse"]
     seen = set(visible)
-    similarity = {n: target_similarity(data, state, result_level, n) for n in candidates}
-
-    ranked = sorted(candidates, key=lambda n: (-similarity[n], n))
+    ranked, scores = retrieval.rank(
+        state["target_id"], result_level, (call["name"], src), candidates,
+        lambda n: target_similarity(data, state, result_level, n), trace,
+    )
+    if retrieval.settings.debug_candidates and "candidates" not in trace:
+        trace["candidates"] = [
+            {"ref": ref(result_level, n), **scores[n]} for n in ranked
+        ]
     selected = ranked[:k if limit is None else min(k, limit)]
     status = "partial" if len(selected) < min(k, len(candidates)) else "ok"
     source_key = f"{'expand' if expand else 'search'}:{level}:{node}"
@@ -758,9 +778,12 @@ def query(data, state, start, call, args, c, step, used, limit=None):
     new, known, items = [], [], []
     for n in selected:
         node_ref = ref(result_level, n)
-        item = {"ref": node_ref, "similarity_to_target": similarity[n]}
+        item = {"ref": node_ref, "similarity_to_target": scores[n]["semantic_raw"]}
         if not expand:
             item["weight"] = rows[n] if level == "coarse" else 1
+        if retrieval.settings.expose_structural_scores_to_agent:
+            item.update(semantic_score=scores[n]["semantic_raw"],
+                        structural_score=scores[n]["structural_normalized"])
         items.append(item)
         if n in seen:
             known.append({
@@ -779,10 +802,9 @@ def query(data, state, start, call, args, c, step, used, limit=None):
     counts["graph_tool_calls"] += 1
     counts["returned_relations"] += len(selected)
     counts["seen_relations"] += len(known)
-    granularity = "fine" if expand else level
     previous = state.get("last_search_granularity")
-    counts["granularity_switches"] += previous is not None and previous != granularity
-    state["last_search_granularity"] = granularity
+    counts["granularity_switches"] += previous is not None and previous != result_level
+    state["last_search_granularity"] = result_level
     if expand:
         counts["community_calls"] += 1
         if node not in state["opened_communities"]:
@@ -801,6 +823,10 @@ def query(data, state, start, call, args, c, step, used, limit=None):
         counts["new_fine_nodes"] += len(new)
         if new:
             state["first_new_fine_round"] = state["first_new_fine_round"] or step
+    trace["returned"] = [
+        {"ref": ref(result_level, n), "already_read": n in seen, **scores[n]} for n in selected
+    ]
+    trace["new_count"] = len(new)
     return source_result(
         src, status, total=len(rows), has_more=bool(source_nodes(data, state, level, node, expand)),
         items=items, executed=True,
@@ -859,13 +885,19 @@ def render_tool_result(result):
             node_ref = item["ref"]
             entry = fresh.pop(node_ref, None)
             if entry is None:
-                sections.append(f"{node_ref} (seen)")
+                content = f"{node_ref} (seen)"
+                if "semantic_score" in item:
+                    content += f"\nSimilarity: {item['semantic_score']:.3f}"
             else:
-                sections.append(node_text(
+                content = node_text(
                     node_ref, entry["text"], degree=entry["structure"]["degree"],
                     members=entry["structure"].get("size"),
                     similarity=item["similarity_to_target"], initial=False,
-                ))
+                )
+            if "structural_score" in item:
+                header, newline, body = content.partition("\n")
+                content = f"{header}\nPPR rank (0–1): {item['structural_score']:.3f}{newline}{body}"
+            sections.append(content)
         status = row["status"]
         if status in ("exhausted", "empty"):
             sections.append(f"No remaining {plural}.")
@@ -996,12 +1028,16 @@ def context_input_limit(c):
     )
 
 
-def pack_tool_batch(data, start, assistant, calls, c, counter, schemas, *, repeat=0):
+def pack_tool_batch(data, start, assistant, calls, c, counter, schemas, *, repeat=0,
+                    retrieval=None, diagnostics=None):
     """Fit paired tool replies by replaying only the requested sources on fresh state."""
     messages = start["messages"]
     step = start["counts"]["model_rounds"]
     per_round = integer(c, "AGENT_MAX_SEARCH_CALLS_PER_ROUND", 4, 1)
     limit = context_input_limit(c)
+    retrieval = retrieval or Retrieval(data, RetrievalSettings.from_config(c))
+    retrieval.rankings.clear()
+    diagnostics = diagnostics if diagnostics is not None else {}
     parsed = []
     for call in calls:
         if call["name"] not in ("search_neighbors", "expand_community"):
@@ -1023,20 +1059,35 @@ def pack_tool_batch(data, start, assistant, calls, c, counter, schemas, *, repea
             for item_index, args in enumerate(queries):
                 position += 1
                 key = (call_index, item_index)
+                center = args.get("center", args.get("community"))
+                trace = diagnostics.setdefault(key, {
+                    "experiment_id": c.get("EXPERIMENT_ID"), "algorithm": AGENT_ALGORITHM,
+                    "retrieval_mode": retrieval.settings.mode, "mode": start["mode"],
+                    "target_id": start["target_id"], "center_id": (
+                        center if isinstance(center, str) and len(center) < 40 else None
+                    ),
+                    "operation": call["name"], "call_index": call_index, "item_index": item_index,
+                    "requested_k": args.get("k") if type(args.get("k")) is int else None,
+                })
+                trace.update(returned=[], returned_count=0, new_count=0)
                 try:
                     if "_pair_error" in args:
                         raise CallError("invalid_args", "Invalid search pair. Expected [node ID, k].")
                     if position > per_round:
                         raise CallError("round_limit", "Round query limit reached.")
                     row, new, known = query(
-                        data, state, start, call, args, c, step, used, caps.get(key),
+                        data, state, start, call, args, c, step, used, retrieval, trace, caps.get(key),
                     )
+                except RetrievalError as error:
+                    trace.update(status="retrieval_error", error_code=error.code, error=str(error))
+                    if error.ppr is not None:
+                        trace["ppr"] = error.ppr
+                    raise
                 except CallError as invalid:
-                    raw_ref = args.get("center", args.get("community")) if isinstance(args, dict) else None
-                    # Invalid IDs are already available in the raw attempt log.
-                    raw_ref = raw_ref if isinstance(raw_ref, str) and len(raw_ref) < 40 else None
-                    row = source_result(raw_ref, invalid.code, message=str(invalid))
+                    row = source_result(trace["center_id"], invalid.code, message=str(invalid))
                     new, known = [], []
+                trace.update(status=row["status"], returned_count=row["returned_count"],
+                             error=row["message"])
                 result["by_source"].append(row)
                 result["new_evidence"].extend(new)
                 result["already_read"].extend(known)
@@ -1076,17 +1127,20 @@ def pack_tool_batch(data, start, assistant, calls, c, counter, schemas, *, repea
             state["context_tokens_available"] = room
             results[-1]["state_delta"]["remaining"]["context_tokens_available"] = room
             state["messages"] = history
+            retrieval.rankings.clear()
             return state, results
         if not delivered:
             only = prediction_only(schemas)
             next_payload = sample_payload(c, state, only, history, repeat=repeat)
             room = limit - counter(history, only, payload=next_payload)
             if room < 0:
+                retrieval.rankings.clear()
                 return None, results
             state["force_submit_next"] = True
             state["context_tokens_available"] = room
             results[-1]["state_delta"] = state_view(data, state, c, new_refs)
             state["messages"] = history
+            retrieval.rankings.clear()
             return state, results
         key, count = delivered[-1]
         caps[key] = count - 1
@@ -1307,7 +1361,7 @@ def invalid_signature(calls, results):
     return ordered_json(errors) if errors else None
 
 
-def handle_round(store, key, task, data, c, classes, schemas, counter):
+def handle_round(store, key, task, data, c, classes, schemas, counter, *, retrieval=None):
     started = time.monotonic()
     if task.get("active") is None:
         start = copy.deepcopy(task["state"])
@@ -1347,6 +1401,7 @@ def handle_round(store, key, task, data, c, classes, schemas, counter):
     runtime = {**c, "_sample_recovery": max(0, task.get("sample_runs", 1) - 1)}
     raw, aid = request_model(store, runtime, "AGENT", key, step, generation, payload)
     calls = []
+    diagnostics = {}
     try:
         message, calls = tool_response(raw, start["messages"])
         if any(call["name"] not in names for call in calls):
@@ -1363,13 +1418,34 @@ def handle_round(store, key, task, data, c, classes, schemas, counter):
         if not predictions and not structural:
             raise CallError("INVALID_SEARCH", "No structurally valid search pair.")
         if not predictions:
-            state, results = pack_tool_batch(data, start, message, calls, c, counter, schemas,
-                                             repeat=task["repeat_id"])
+            state, results = pack_tool_batch(
+                data, start, message, calls, c, counter, schemas, repeat=task["repeat_id"],
+                retrieval=retrieval, diagnostics=diagnostics,
+            )
             signature = invalid_signature(calls, results) if state is not None else None
             if signature and signature == start.get("last_invalid_signature"):
                 raise CallError("REPEATED_INVALID_ACTION", "Repeated invalid search without progress.")
             if state is not None:
                 state["last_invalid_signature"] = signature
+    except RetrievalError as error:
+        # Discard the in-progress tool batch without rejecting the model request.
+        for trace in diagnostics.values():
+            if trace["status"] in ("ok", "partial", "empty"):
+                trace["status"] = "rolled_back"
+            trace.update(returned=[], returned_count=0, new_count=0)
+        task.update(status="data_failure", failure_code=error.code, prediction=None,
+                    state=start, active=None)
+        task["elapsed_seconds"] = task.get("elapsed_seconds", 0) + time.monotonic() - started
+        store.commit_step(key, task, {
+            "step_id": step, "generation_index": generation, "event_status": "retrieval_failure",
+            "code": error.code, "attempt_id": aid, "calls": calls, "results": [],
+            "retrieval": list(diagnostics.values()),
+            "remaining_before": remaining(start, c), "remaining_after": remaining(start, c),
+        }, failure={
+            "owner": key, "step_id": step, "generation_index": generation,
+            "attempt_id": aid, "code": error.code, "message": str(error), "exposed": False,
+        })
+        return
     except CallError as error:
         task["elapsed_seconds"] = task.get("elapsed_seconds", 0) + time.monotonic() - started
         failure = {
@@ -1396,6 +1472,7 @@ def handle_round(store, key, task, data, c, classes, schemas, counter):
                 event = {
                     "step_id": step, "generation_index": generation, "event_status": "repeat_error_predict_only",
                     "code": error.code, "attempt_id": aid, "calls": calls, "results": [],
+                    "retrieval": list(diagnostics.values()),
                     "remaining_before": remaining(active["start"], c), "remaining_after": remaining(start, c),
                 }
                 store.commit_step(key, task, event, rejection=(aid, failure))
@@ -1406,6 +1483,7 @@ def handle_round(store, key, task, data, c, classes, schemas, counter):
             event = {
                 "step_id": step, "generation_index": generation, "event_status": "invalid_call",
                 "code": error.code, "attempt_id": aid, "calls": calls, "results": [],
+                "retrieval": list(diagnostics.values()),
                 "remaining_before": remaining(start, c), "remaining_after": remaining(start, c),
             }
         else:
@@ -1481,6 +1559,7 @@ def handle_round(store, key, task, data, c, classes, schemas, counter):
     store.commit_step(key, task, {
         "step_id": step, "generation_index": generation, "accepted_attempt_id": aid,
         "event_status": event_status, "calls": calls, "results": results,
+        "retrieval": list(diagnostics.values()),
         "duplicate_predictions": max(0, len(predictions) - 1),
         "new_evidence_count": sum(len(r.get("new_evidence", [])) for r in results),
         "remaining_before": remaining(start, c), "remaining_after": remaining(state, c),
@@ -1495,7 +1574,8 @@ def temporary_io(error):
     return isinstance(error, OSError) and error.errno in (errno.EAGAIN, errno.EBUSY, errno.EINTR, errno.ETIMEDOUT)
 
 
-def run_sample_turns(store, key, data, c, classes, tools, counter):
+def run_sample_turns(store, key, data, c, classes, tools, counter, *, retrieval=None):
+    retrieval = retrieval or Retrieval(data, RetrievalSettings.from_config(c))
     task = store.task(key)
     task.pop("next_retry_at", None)
     task["status"] = "running"
@@ -1505,7 +1585,7 @@ def run_sample_turns(store, key, data, c, classes, tools, counter):
     try:
         while task["status"] == "running":
             turn_started = time.monotonic()
-            handle_round(store, key, task, data, c, classes, tools, counter)
+            handle_round(store, key, task, data, c, classes, tools, counter, retrieval=retrieval)
         return task["status"], None
     except Exception as error:
         # In-memory state can be ahead of the last successful SQLite commit.
@@ -1544,6 +1624,8 @@ def run_tasks(store, plan, data, c, classes, schemas, counter):
     statuses = store.task_statuses()
     queue = {key: 0.0 for key in plan if statuses[key] in eligible}
     cycles = {}
+    retrieval_settings = RetrievalSettings.from_config(c)
+    ppr_cache = PPRCache(data) if retrieval_settings.mode == "target_ppr" else None
     for key in queue:
         if statuses[key] == "retry_pending":
             queue[key] = store.task(key).get("next_retry_at", 0)
@@ -1552,7 +1634,10 @@ def run_tasks(store, plan, data, c, classes, schemas, counter):
         connection = Store(store.path, initialize=False)
         with closing(connection.db):
             mode = connection.task(key)["mode"]
-            return key, *run_sample_turns(connection, key, data, c, classes, schemas[mode], counter)
+            retrieval = Retrieval(data, retrieval_settings, ppr_cache)
+            return key, *run_sample_turns(
+                connection, key, data, c, classes, schemas[mode], counter, retrieval=retrieval,
+            )
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
         while queue:
@@ -1670,7 +1755,8 @@ def agent_modes(c):
 
 
 def run(c, *, capability_only=False):
-    c = {**c, "AGENT_ENABLE_THINKING": "false"}
+    retrieval = RetrievalSettings.from_config(c)
+    c = {**c, **retrieval.env(), "AGENT_ENABLE_THINKING": "false"}
     modes = agent_modes(c)
     repeats = [int(x) for x in csv_values(c, "AGENT_REPEAT_IDS", "0")]
     if not repeats:
@@ -1759,6 +1845,7 @@ def run(c, *, capability_only=False):
                 "algorithm": AGENT_ALGORITHM,
                 "thinking_request": AGENT_THINKING,
                 "search_schema_variant": c.get("AGENT_SEARCH_SCHEMA_VARIANT", "prefix_items"),
+                "retrieval": asdict(retrieval),
                 "normalization_version": NORMALIZATION_VERSION,
                 "renderer_version": "v4.0",
                 "dynamic_disclosure_version": "v4.0",
@@ -1830,7 +1917,9 @@ def main():
                         help="Verify the selected tool schema without running classification tasks")
     args = parser.parse_args()
     try:
-        agent_modes(load_env(args.env))
+        public = load_env(args.env)
+        agent_modes(public)
+        RetrievalSettings.from_config(public)
     except ConfigFailure as error:
         parser.error(str(error))
     c = load_env(args.env, model_stage="AGENT")
