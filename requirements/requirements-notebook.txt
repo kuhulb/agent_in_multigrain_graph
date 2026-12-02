@@ -1,0 +1,4 @@
+# Optional. Use an isolated notebook environment or an existing Jupyter deployment.
+jupyterlab>=4.0,<5
+ipykernel>=6.29,<8
+pandas>=2.2,<4

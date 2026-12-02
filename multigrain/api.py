@@ -106,3 +106,47 @@ def analyze_retrieval(config=None, **query):
     from multigrain.evaluation.diagnostics import compare_retrieval
 
     return compare_retrieval(_config(config), **query)
+
+
+def inspect_graph(config=None, *, community=None):
+    """Inspect an existing ready graph, without initializing either model stage."""
+    from multigrain.graph.artifacts import load_search_data
+
+    cfg = _config(config)
+    folder = cfg.base / cfg.dataset.graph
+    graph = load_search_data(folder)
+    member_lists = graph["members"]
+    result = {"folder": str(folder), "manifest_sha256": graph["manifest_hash"],
+              "fine_nodes": len(graph["fine_texts"]), "communities": len(member_lists),
+              "community_sizes": [len(group) for group in member_lists]}
+    stats = folder / "graph_statistics.json"
+    result["statistics"] = read_json(stats) if stats.is_file() else None
+    if community is not None:
+        if type(community) is not int or not 0 <= community < len(member_lists):
+            raise ConfigFailure("Invalid community ID")
+        result["members"] = member_lists[community]
+    return result
+
+
+def compare_experiments(before, after, *, config=None):
+    from multigrain.evaluation.diagnostics import compare_runs
+
+    return compare_runs(experiment_folder(before, config), experiment_folder(after, config))
+
+
+def start_experiment(config=None, *, confirm_run_id, resume=False):
+    from multigrain.experiment.control import launch
+
+    return launch(_config(config), confirm_run_id=confirm_run_id, resume=resume)
+
+
+def experiment_status(config=None):
+    from multigrain.experiment.control import get_status
+
+    return get_status(_config(config))
+
+
+def stop_experiment(config=None, *, confirm_run_id):
+    from multigrain.experiment.control import stop
+
+    return stop(_config(config), confirm_run_id=confirm_run_id)
