@@ -51,7 +51,7 @@ def evidence(data, state, level, node):
 
 
 def remaining(state, c):
-    return {
+    budget = {
         "graph_tool_calls": max(
             0, integer(c, "AGENT_MAX_GRAPH_TOOL_CALLS", 6) - state["counts"]["graph_tool_calls"]
         ),
@@ -60,6 +60,13 @@ def remaining(state, c):
         ),
         "context_tokens_available": state.get("context_tokens_available"),
     }
+    if state["mode"] == "multi":
+        counts = state["counts"]
+        budget["fine_grained_queries"] = max(
+            0, integer(c, "AGENT_MULTI_MAX_FINE_QUERIES", 2)
+            - counts["fine_center_queries"] - counts["community_calls"],
+        )
+    return budget
 
 
 def source_progress(state, level, node, expand):
@@ -86,30 +93,28 @@ def allowed(data, state, c, decision=False):
     ):
         return tools, levels
     mode = state["mode"]
+    if mode == "multi":
+        return ["search_neighbors", "expand_community", "predict"], ["coarse", "fine"]
     count_seen = len(state["seen_fine"]) + len(state["seen_coarse"])
 
-    def available(kind, level, node, expand=False):
-        key = f"{kind}:{level}:{node}"
-        progress, source = source_progress(state, level, node, expand)
+    def available(level, node):
+        key = f"search:{level}:{node}"
+        progress, source = source_progress(state, level, node, False)
         return (
             source not in progress and state["blocked"].get(key) != count_seen
-            and bool(source_nodes(data, level, node, expand))
+            and bool(source_nodes(data, level, node))
         )
 
-    if mode in ("coarse_only", "multi") and any(
-        available("search", "coarse", n) for n in state["seen_coarse"]
+    if mode == "coarse_only" and any(
+        available("coarse", n) for n in state["seen_coarse"]
     ):
         levels.append("coarse")
-    if mode in ("fine_only", "multi") and any(
-        available("search", "fine", n) for n in state["seen_fine"]
+    if mode == "fine_only" and any(
+        available("fine", n) for n in state["seen_fine"]
     ):
         levels.append("fine")
     if levels:
         tools.insert(0, "search_neighbors")
-    if mode == "multi" and any(
-        available("expand", "coarse", n, True) for n in state["seen_coarse"]
-    ):
-        tools.insert(-1, "expand_community")
     return tools, levels
 
 

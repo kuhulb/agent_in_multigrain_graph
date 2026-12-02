@@ -95,7 +95,8 @@ def make_sample_state(data, target, mode, classes, c, counter=None, *, repeat=0,
     s["counts"]["initial_evidence_chars"] = len(target_evidence["text"]) + (
         len(community["text"]) if community else 0
     )
-    blocks.append(f"Remaining source queries: {remaining(s, c)['graph_tool_calls']}")
+    budget = remaining(s, c)
+    blocks.append(query_budget_text(budget["graph_tool_calls"], budget.get("fine_grained_queries")))
     s["messages"] = [
         {"role": "system", "content": system_prompt(classes, mode)},
         {"role": "user", "content": "\n\n".join(blocks)},
@@ -127,6 +128,13 @@ def node_text(header, text, *, degree=None, members=None, similarity=None, initi
         fields.append(f"Similarity to target: {similarity:.3f}")
     body = ["  " + line for line in text.split("\n")]
     return "\n".join([header, *fields, "Text:", *body])
+
+
+def query_budget_text(total, fine=None):
+    text = f"Remaining source queries: {total}"
+    if fine is not None:
+        text += f"\nRemaining fine-grained queries: {fine}"
+    return text
 
 
 def render_tool_result(result):
@@ -171,7 +179,7 @@ def render_tool_result(result):
         elif status == "context_limited":
             sections.append("Insufficient context capacity.")
         blocks.extend(sections)
-    blocks.append(f"Remaining source queries: {result['budget']}")
+    blocks.append(query_budget_text(result["budget"], result.get("fine_grained_budget")))
     return "\n\n".join(blocks)
 
 
@@ -265,15 +273,17 @@ def pack_tool_batch(data, start, assistant, calls, c, counter, schemas, *, repea
                 elif row["status"] == "duplicate_source_query":
                     counts["duplicate_queries"] += 1
                     counts["duplicate_source_queries"] += 1
-                elif row["status"] in ("budget_exhausted", "round_limit", "context_limited"):
+                elif row["status"] in ("budget_exhausted", "fine_budget_exhausted", "round_limit", "context_limited"):
                     counts["skipped_queries"] += 1
                 elif row["status"] == "empty":
                     counts["empty_queries"] += 1
             result["ok"] = any(r["executed"] for r in result["by_source"])
             results.append(result)
-        budget = remaining(state, c)["graph_tool_calls"]
+        budget = remaining(state, c)
         for result in results:
-            result["budget"] = budget
+            result["budget"] = budget["graph_tool_calls"]
+            if "fine_grained_queries" in budget:
+                result["fine_grained_budget"] = budget["fine_grained_queries"]
             for row in result["by_source"]:
                 if row["total_count"] is not None:
                     row["remaining"] = row["total_count"] if row["status"] == "context_limited" else 0

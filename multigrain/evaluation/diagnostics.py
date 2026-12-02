@@ -112,7 +112,7 @@ def compare_runs(before, after):
 def compare_retrieval(cfg, *, target_id=None, center=None, operation="search_neighbors", k=None,
                       semantic_weight=None, history=None):
     if history is not None:
-        if history.get("algorithm") not in ("multigrain-agent-v4.5", "multigrain-agent-v4.5.1") or not history.get("graph_manifest_sha256"):
+        if history.get("algorithm") not in ("multigrain-agent-v4.5", "multigrain-agent-v4.5.1", "multigrain-agent-v4.5.2") or not history.get("graph_manifest_sha256"):
             return {"comparable": False, "reason": "Historical trace cannot verify a complete candidate pool"}
         target_id, center, operation, k = (history.get(key) for key in (
             "target_id", "center_id", "operation", "requested_k",

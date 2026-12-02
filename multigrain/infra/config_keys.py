@@ -40,6 +40,7 @@ ENV_KEYS = {
     "search.max_model_rounds": "AGENT_MAX_MODEL_ROUNDS",
     "search.max_search_calls_per_round": "AGENT_MAX_SEARCH_CALLS_PER_ROUND",
     "search.max_graph_tool_calls": "AGENT_MAX_GRAPH_TOOL_CALLS",
+    "search.multi_max_fine_queries": "AGENT_MULTI_MAX_FINE_QUERIES",
     "search.min_k": "AGENT_MIN_K",
     "search.max_k": "AGENT_MAX_K",
     "search.suggested_k": "AGENT_SUGGESTED_K",

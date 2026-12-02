@@ -93,8 +93,9 @@ def tool_schemas(classes, c=None, *, mode):
     if mode == "multi":
         tools.append(schema(
             "expand_community",
-            "Retrieve fine-grained member nodes of previously seen coarse-grained nodes, ranked by "
-            "relevance to the target node. Previously seen nodes count toward k and are referenced by ID. "
+            "Expand previously observed coarse-grained nodes, excluding the target node's own community, "
+            "to retrieve detailed member-level evidence from relevant regions. "
+            "Previously seen nodes count toward k and are referenced by ID. "
             "Expand each community only once.",
             "search", search_schema(
                 "A list of [node ID, k] pairs. Use coarse-grained node IDs (C:) seen before this round. "

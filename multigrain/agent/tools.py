@@ -76,13 +76,26 @@ def query(data, state, start, call, args, c, step, retrieval, trace, limit=None)
     if src not in start["first_seen_step"]:
         raise CallError("invalid_center", f"Node {src} has not been seen.")
     _, node = parse_ref(src, data)
+    if expand and node == start["home_id"]:
+        raise CallError(
+            "invalid_center",
+            f"Cannot expand {src} because it is the target node's own community. "
+            "Search fine-grained neighbors for local evidence, or search coarse-grained neighbors "
+            "to discover other relevant communities.",
+        )
     progress, progress_key = source_progress(state, level, node, expand)
     result_level = "fine" if expand else level
     trace["granularity"] = result_level
     if progress_key in progress:
         raise CallError("duplicate_source_query", f"{src} was already queried with this tool. Choose another source or predict.")
-    if not remaining(state, c)["graph_tool_calls"]:
+    budget = remaining(state, c)
+    if not budget["graph_tool_calls"]:
         raise CallError("budget_exhausted", "Search budget exhausted.")
+    if mode == "multi" and result_level == "fine" and not budget["fine_grained_queries"]:
+        raise CallError(
+            "fine_budget_exhausted",
+            "Fine-grained query budget exhausted. Search coarse-grained neighbors or predict.",
+        )
     candidate_started = perf_counter()
     rows = data["members"][node] if expand else data[level + "_adj"][node]
     candidates = source_nodes(data, level, node, expand)

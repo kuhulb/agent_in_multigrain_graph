@@ -316,9 +316,11 @@ def test_flat_f1510_is_not_a_different_action_and_pair_errors_are_not_silent(dat
     assert refs(retrieved[0]["by_source"][0]) == ["F:1"]
     assert retrieved[0]["by_source"][0]["executed"]
     assert next_state["counts"]["graph_tool_calls"] == 1
-    call_value = call("expand_community", {"center": "C:0", "k": 2})
-    _, results = pack(data, config, [call_value])
-    assert refs(results[0]["by_source"][0]) == ["F:0", "F:1"]
+    call_value = call("expand_community", {"center": "C:1", "k": 2})
+    multi, _ = pack(data, config, [call("search_neighbors", {"center": "C:0", "k": 1}, id="discover")])
+    multi["counts"]["model_rounds"] += 1
+    _, results = pack(data, config, [call_value], multi)
+    assert refs(results[0]["by_source"][0]) == ["F:2", "F:3"]
 
 
 def test_partial_compatibility_history_keeps_invalid_item_and_position(data, config):

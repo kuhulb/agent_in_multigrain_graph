@@ -46,6 +46,7 @@ search:
   max_model_rounds: 14  # 包含保留给预测的最终轮
   max_search_calls_per_round: 4  # 每轮跨工具的逻辑查询上限
   max_graph_tool_calls: 6  # 单样本实际执行的查询上限
+  multi_max_fine_queries: 2  # 仅 Multi，细图邻居搜索和社区展开共享
   min_k: 1  # 每来源 k 下限
   max_k: 10  # 每来源 k 上限
   suggested_k: 5  # 保留旧公开字段，当前策略自行决定 k

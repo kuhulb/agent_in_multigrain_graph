@@ -74,6 +74,7 @@ class SearchConfig:
     max_model_rounds: int
     max_search_calls_per_round: int
     max_graph_tool_calls: int
+    multi_max_fine_queries: int
     min_k: int
     max_k: int
     suggested_k: int
@@ -280,7 +281,7 @@ class ExperimentConfig:
         if s.schema_variant not in ("prefix_items", "simplified"):
             raise ConfigFailure("Invalid search.schema_variant")
         if (min(s.max_model_rounds, s.max_search_calls_per_round, s.min_k, s.suggested_k) < 1
-                or s.max_graph_tool_calls < 0 or s.max_k < s.min_k
+                or min(s.max_graph_tool_calls, s.multi_max_fine_queries) < 0 or s.max_k < s.min_k
                 or not 0 <= s.context_safety_tokens < s.context_window_tokens):
             raise ConfigFailure("Invalid search budgets, k range or context window")
         emb = self.build["embedding"]

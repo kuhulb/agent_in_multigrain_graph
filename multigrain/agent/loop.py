@@ -213,9 +213,12 @@ def handle_round(store, key, task, data, c, classes, schemas, counter, *, retrie
         if state is None:
             state = copy.deepcopy(start)
             state["force_submit_next"] = True
+            budget = remaining(start, c)
             for call, result in zip(calls, results, strict=True):
                 clean = result_shell(call)
-                clean.update(status="context_limited", budget=remaining(start, c)["graph_tool_calls"])
+                clean.update(status="context_limited", budget=budget["graph_tool_calls"])
+                if "fine_grained_queries" in budget:
+                    clean["fine_grained_budget"] = budget["fine_grained_queries"]
                 result.clear()
                 result.update(clean)
             event_status = "context_replan"

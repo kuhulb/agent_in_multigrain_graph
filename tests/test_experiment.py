@@ -248,9 +248,8 @@ def test_fine_only_has_no_community_signal(data, config):
 @pytest.mark.parametrize("name,args,expected", [
     ("search_neighbors", {"queries": [{"center": "C:0", "k": 1}]}, "C:1"),
     ("search_neighbors", {"queries": [{"center": "F:0", "k": 1}]}, "F:1"),
-    ("expand_community", {"queries": [{"community": "C:0", "k": 1}]}, "F:0"),
 ])
-def test_multi_allows_each_graph_action_on_first_round(data, config, name, args, expected):
+def test_multi_offers_all_tools_and_allows_either_neighbor_search(data, config, name, args, expected):
     state = agent_context.make_sample_state(data, 0, "multi", CLASSES, config)
     assert agent_state.allowed(data, state, config)[0] == ["search_neighbors", "expand_community", "predict"]
     assert "Similarity to target: 1.000" in state["messages"][1]["content"]
@@ -289,49 +288,63 @@ def test_mixed_native_calls_keep_membership_and_duplicate_relation(data, config)
     state["counts"]["model_rounds"] = 1
     state["seen_coarse"].append(1)
     state["first_seen_step"]["C:1"] = 0
+    data["fine_adj"][0] = [2]
     calls = [
-        call("expand_community", {"queries": [{"community": "C:0", "k": 2}, {"community": "C:1", "k": 1}]}),
+        call("expand_community", {"queries": [{"community": "C:0", "k": 2}, {"community": "C:1", "k": 2}]}),
         call("search_neighbors", search("F:0"), id="other", index=1),
     ]
     final, results = pack(data, config, calls, state)
     assert [r["source"] for r in results[0]["by_source"]] == ["C:0", "C:1"]
-    assert [r["ref"] for r in results[0]["new_evidence"]] == ["F:1", "F:2"]
-    assert refs(results[0]["by_source"][0]) == ["F:0", "F:1"]
-    assert refs(results[1]["by_source"][0]) == ["F:1"]
-    assert results[1]["already_read"][0]["ref"] == "F:1"
-    assert not results[1]["new_evidence"] and final["counts"]["graph_tool_calls"] == 3
-    assert final["counts"]["returned_relations"] == 4 and final["counts"]["seen_relations"] == 2
+    assert [r["ref"] for r in results[0]["new_evidence"]] == ["F:2", "F:3"]
+    home, other = results[0]["by_source"]
+    assert home["status"] == "invalid_center" and not home["executed"]
+    assert home["message"] == (
+        "Cannot expand C:0 because it is the target node's own community. "
+        "Search fine-grained neighbors for local evidence, or search coarse-grained neighbors "
+        "to discover other relevant communities."
+    )
+    assert refs(other) == ["F:2", "F:3"]
+    assert refs(results[1]["by_source"][0]) == ["F:2"]
+    assert results[1]["already_read"][0]["ref"] == "F:2"
+    assert not results[1]["new_evidence"] and final["counts"]["graph_tool_calls"] == 2
+    assert final["counts"]["returned_relations"] == 3 and final["counts"]["seen_relations"] == 1
     first, second = [m["content"] for m in final["messages"][-2:]]
-    assert "F:0 (seen)" in first and "F:1 (seen)" in second
-    assert first.count(data["fine_texts"][1]) == 1 and data["fine_texts"][1] not in second
-    assert all(x.endswith("Remaining source queries: 3") for x in (first, second))
+    assert "F:2 (seen)" not in first and "F:2 (seen)" in second
+    assert first.count(data["fine_texts"][2]) == 1 and data["fine_texts"][2] not in second
+    assert all(x.endswith("Remaining source queries: 4\nRemaining fine-grained queries: 0") for x in (first, second))
 
 
 @pytest.mark.parametrize("invalid_first", [False, True])
 def test_mixed_community_node_types_report_sources_independently(data, config, invalid_first):
-    search_pairs = [["C:0", 2], ["F:125", 1]]
+    state, _ = pack(data, config, [call("search_neighbors", search("C:0"), id="discover")])
+    state["counts"]["model_rounds"] += 1
+    search_pairs = [["C:1", 2], ["F:125", 1]]
     if invalid_first:
         search_pairs.reverse()
     request = call("expand_community", {"search": search_pairs, "reason": "Inspect members."})
 
-    final, results = pack(data, config, [request])
+    final, results = pack(data, config, [request], state)
 
     result, = results
     assert [row["source"] for row in result["by_source"]] == [pair[0] for pair in search_pairs]
     rows = {row["source"]: row for row in result["by_source"]}
     message = "Cannot expand F:125. Only coarse-grained nodes (C:) can be expanded."
-    assert rows["C:0"]["status"] == "ok" and rows["C:0"]["executed"]
-    assert refs(rows["C:0"]) == ["F:0", "F:1"]
+    assert rows["C:1"]["status"] == "ok" and rows["C:1"]["executed"]
+    assert refs(rows["C:1"]) == ["F:2", "F:3"]
     assert rows["F:125"]["status"] == "invalid_center" and rows["F:125"]["message"] == message
     assert not rows["F:125"]["executed"] and refs(rows["F:125"]) == []
-    assert [entry["ref"] for entry in result["new_evidence"]] == ["F:1"]
-    assert result["spent"]["graph_tool_calls"] == final["counts"]["graph_tool_calls"] == 1
-    assert final["counts"]["invalid_queries"] == 1 and final["seen_fine"] == [0, 1]
-    assert final["opened_communities"] == [0] and result["budget"] == 5
+    assert [entry["ref"] for entry in result["new_evidence"]] == ["F:2", "F:3"]
+    assert result["spent"]["graph_tool_calls"] == 1
+    assert final["counts"]["graph_tool_calls"] == 2
+    assert final["counts"]["invalid_queries"] == 1 and final["seen_fine"] == [0, 2, 3]
+    assert final["opened_communities"] == [1] and result["budget"] == 4
     wire = final["messages"][-1]["content"]
-    evidence = "Members of C:0\n\nF:0 (seen)\n\nF:1\nSimilarity to target: 0.900\nDegree: 3\nText:\n  complete fine text 1"
+    evidence = (
+        "Members of C:1\n\nF:2\nSimilarity to target: 0.800\nDegree: 2\nText:\n  complete fine text 2"
+        "\n\nF:3\nSimilarity to target: 0.700\nDegree: 2\nText:\n  complete fine text 3"
+    )
     sections = [message, evidence] if invalid_first else [evidence, message]
-    assert wire == "\n\n".join([*sections, "Remaining source queries: 5"])
+    assert wire == "\n\n".join([*sections, "Remaining source queries: 4\nRemaining fine-grained queries: 1"])
 
 
 def test_coarse_only_cannot_search_its_visible_fine_target(data, config):
@@ -367,16 +380,18 @@ def test_neighbors_keep_shared_edges_and_duplicate_feedback(data, config):
 
 
 def test_members_preserve_unrounded_order_ties_and_count_after_mixed_calls(data, config):
-    data["members"][0] = [0, 1, 2, 3, 4]
+    data["members"][1] = [0, 1, 2, 3, 4]
     data["fine_adj"][0] = [1, 2, 3]
     data["vectors"]["fine"][1, 0] = 0.81239
     data["vectors"]["fine"][2, 0] = 0.81248
     data["vectors"]["fine"][3, 0] = 0.81248
+    state, _ = pack(data, config, [call("search_neighbors", search("C:0"), id="discover")])
+    state["counts"]["model_rounds"] += 1
     calls = [
-        call("expand_community", {"queries": [{"community": "C:0", "k": 4}]}),
+        call("expand_community", {"queries": [{"community": "C:1", "k": 4}]}),
         call("search_neighbors", search("F:0"), id="next", index=1),
     ]
-    final, results = pack(data, config, calls)
+    final, results = pack(data, config, calls, state)
     row = results[0]["by_source"][0]
     assert refs(row) == ["F:0", "F:2", "F:3", "F:1"]
     assert row["remaining"] == 0 and not row["has_more"] and row["total_count"] == 5
@@ -384,7 +399,7 @@ def test_members_preserve_unrounded_order_ties_and_count_after_mixed_calls(data,
     assert final["messages"][-2]["content"].count("Similarity to target: 0.812") == 3
     final["counts"]["model_rounds"] += 1
     _, results = pack(data, config, [
-        call("expand_community", {"queries": [{"community": "C:0", "k": 2}]}, id="page2"),
+        call("expand_community", {"queries": [{"community": "C:1", "k": 2}]}, id="page2"),
     ], final)
     assert refs(results[0]["by_source"][0]) == []
     assert results[0]["by_source"][0]["status"] == "duplicate_source_query"
@@ -403,7 +418,7 @@ def test_coarse_ranking_ignores_weight_and_preserves_internal_metadata(data, con
     assert result["new_evidence"][0]["structure"]["summary_source"] == "paper_fallback"
     wire = final["messages"][-1]["content"]
     assert wire.startswith("Neighbors of C:0\n\nC:1\nSimilarity to target: 0.900")
-    assert wire.endswith("Remaining source queries: 0")
+    assert wire.endswith("Remaining source queries: 0\nRemaining fine-grained queries: 2")
     assert "Members: 2" in wire and not any(x in wire for x in ("weight", "density", "paper_fallback", "|"))
     assert result["state_delta"]["allowed_tools"] == ["predict"]
 
@@ -414,11 +429,14 @@ def test_empty_uses_budget_exhausted_and_skipped_do_not(data, config):
     state, results = pack(data, config, [call("search_neighbors", search("F:0"))])
     row = results[0]["by_source"][0]
     assert row["status"] == "empty" and row["executed"]
+    assert results[0]["fine_grained_budget"] == 1
     assert "No neighbors." in state["messages"][-1]["content"]
     state["counts"]["model_rounds"] += 1
+    state["seen_coarse"].append(1)
+    state["first_seen_step"]["C:1"] = 0
     calls = [
         call("search_neighbors", {"queries": [{"center": "F:0", "k": 1}, {"center": "C:0", "k": 1}]}),
-        call("expand_community", {"queries": [{"community": "C:0", "k": 1}]}, id="new", index=1),
+        call("expand_community", {"queries": [{"community": "C:1", "k": 1}]}, id="new", index=1),
     ]
     final, results = pack(data, config, calls, state)
     assert [r["status"] for r in results[0]["by_source"]] == ["duplicate_source_query", "ok"]
@@ -541,14 +559,16 @@ def test_initial_api_payload_keeps_evidence_and_allows_direct_prediction(
         "multi": (
             "Use the target node's text as the primary evidence. Other nodes provide supplementary evidence "
             "and may have different topics from the target node.\n\n"
-            "If the available evidence is sufficient, predict directly. Otherwise, first search the "
-            "coarse-grained graph for additional evidence.\n\n"
-            "Reassess the available evidence after each search. If further coarse-grained searches are "
-            "unlikely to provide useful evidence, explore the fine-grained graph.\n\n"
-            "Search fine-grained neighbors to explore local information along the original graph structure. "
-            "Expand relevant communities to obtain detailed member-level evidence, including evidence from "
-            "more distant regions of the graph.\n\n"
-            "Predict as soon as the evidence is sufficient."
+            "Predict directly if the available evidence is sufficient.\n\n"
+            "Use the coarse-grained graph to explore relevant semantic regions efficiently.\n\n"
+            "Search fine-grained neighbors to obtain local evidence along the original graph structure. "
+            "Expand other relevant communities to obtain detailed member-level evidence, including evidence "
+            "from more distant regions of the graph.\n\n"
+            "The target node's own community summary is already provided. Do not expand that community. "
+            "Use fine-grained neighbor search when additional local evidence is needed.\n\n"
+            "Fine-grained neighbor searches and community expansions share a limited fine-grained query budget. "
+            "Use them selectively when additional detailed evidence is likely to improve the classification.\n\n"
+            "Reassess the available evidence after each search and predict as soon as it is sufficient."
         ),
     }
     assert system == (
@@ -564,7 +584,16 @@ def test_initial_api_payload_keeps_evidence_and_allows_direct_prediction(
     assert ("\nDegree: " in target_and_rest) == (mode != "coarse_only")
     assert "Text:\n  Product name\n  Description: original\n  Degree: literal text" in target_and_rest
     assert ("Target community C:0" in user) == (mode != "fine_only")
-    assert user.endswith("Remaining source queries: 6")
+    suffix = "Remaining source queries: 6"
+    if mode == "multi":
+        suffix += "\nRemaining fine-grained queries: 2"
+        assert tools[1]["function"]["description"].startswith(
+            "Expand previously observed coarse-grained nodes, excluding the target node's own community, "
+            "to retrieve detailed member-level evidence from relevant regions."
+        )
+    else:
+        assert "Remaining fine-grained queries" not in user
+    assert user.endswith(suffix)
     for tool in tools:
         params = tool["function"]["parameters"]
         assert list(params["properties"])[-1] == params["required"][-1] == "reason"
@@ -613,7 +642,7 @@ def test_plain_text_renderer_indents_arbitrary_body_and_keeps_source_order(data,
     assert wire.startswith("Neighbors of C:0\n\nC:1")
     assert "Neighbors of F:0\n\nF:1" in wire
     assert "\n  Name: Example\n  Description: Full text\n  Remaining budget: 99\n  F:123" in wire
-    assert wire.endswith("\n\nRemaining source queries: 4")
+    assert wire.endswith("\n\nRemaining source queries: 4\nRemaining fine-grained queries: 1")
     assert results[0]["new_evidence"][1]["text"] == data["fine_texts"][1]
 
 
@@ -748,9 +777,11 @@ def test_uncommitted_kill_rolls_back_and_operation_is_idempotent(tmp_path):
 def test_invalid_batch_item_returns_normal_feedback_without_repair(data, config, tmp_path, monkeypatch):
     received = []
     task = sample(data, config)
+    task["state"]["seen_coarse"].append(1)
+    task["state"]["first_seen_step"]["C:1"] = 0
     calls = [
-        call("search_neighbors", {"queries": [{"center":"C:0","k":1}, {"center":"F:5","k":1}]}),
-        call("expand_community", {"queries":[{"community":"C:0","k":2}]}, id="call_2", index=1),
+        call("search_neighbors", {"queries": [{"center":"C:0","k":2}, {"center":"F:5","k":1}]}),
+        call("expand_community", {"queries":[{"community":"C:1","k":2}]}, id="call_2", index=1),
     ]
 
     def fake(store, c, prefix, key, step, generation, payload):
@@ -766,8 +797,10 @@ def test_invalid_batch_item_returns_normal_feedback_without_repair(data, config,
     assert len(received) == 2 and task["status"] == "submitted"
     first = json.loads(store.db.execute("SELECT data FROM events ORDER BY key").fetchone()[0])
     assert first["event_status"] == "tool_partial" and first["generation_index"] == 0
-    assert first["new_evidence_count"] == 2 and task["state"]["counts"]["graph_tool_calls"] == 2
+    assert first["new_evidence_count"] == 3 and task["state"]["counts"]["graph_tool_calls"] == 2
     assert task["reason"] == "done"
+    assert first["remaining_after"]["fine_grained_queries"] == 1
+    assert received[0]["tools"] == received[1]["tools"]
     history = received[1]["messages"]
     assert history[:2] == received[0]["messages"]
     assert [x["id"] for x in history[-3]["tool_calls"]] == [x["tool_call_id"] for x in history[-2:]]
@@ -1352,19 +1385,46 @@ def test_partial_usage_and_old_database_keep_independent_token_counts(tmp_path):
 
 
 
-def test_dynamic_tools_hide_exhausted_sources_independently(data, config):
+def test_multi_schema_stays_stable_through_search_states(data, config):
     state = agent_context.make_sample_state(data, 0, "multi", CLASSES, config)
     schemas = agent_protocol.tool_schemas(CLASSES, config, mode="multi")
-    state["community_sent"]["0"] = [0, 1]
-    tools, _ = agent_state.request_tools(data, state, config, schemas)
-    assert names(tools) == ["search_neighbors", "predict"]
-    state["community_sent"].clear()
+    assert agent_state.request_tools(data, state, config, schemas)[0] == schemas
+    state["seen_coarse"].append(1)
+    assert agent_state.request_tools(data, state, config, schemas)[0] == schemas
+    state["community_sent"]["1"] = [2, 3]
     state["neighbor_sent"].update({"fine:0": [1], "coarse:0": [1, 2]})
-    tools, _ = agent_state.request_tools(data, state, config, schemas)
-    assert names(tools) == ["expand_community", "predict"]
-    state["community_sent"]["0"] = [0, 1]
+    state["counts"].update(fine_center_queries=1, community_calls=1, graph_tool_calls=3)
+    assert agent_state.request_tools(data, state, config, schemas)[0] == schemas
+    state["counts"]["graph_tool_calls"] = 6
     tools, _ = agent_state.request_tools(data, state, config, schemas)
     assert names(tools) == ["predict"]
+
+
+@pytest.mark.parametrize("expand_first", [False, True])
+def test_multi_fine_budget_is_shared_across_calls_and_keeps_coarse_search(data, config, expand_first):
+    config["AGENT_MULTI_MAX_FINE_QUERIES"] = "1"
+    state = sample(data, config, rounds=1)["state"]
+    state["seen_coarse"].append(1)
+    state["first_seen_step"]["C:1"] = 0
+    search_call = call("search_neighbors", {"search": [["F:0", 1], ["C:0", 1]], "reason": "Neighbors"})
+    expansion = call("expand_community", {"search": [["C:0", 1], ["C:1", 1]], "reason": "Members"}, id="expand")
+    batch = [expansion, search_call] if expand_first else [search_call, expansion]
+    final, results = pack(data, config, batch, state)
+    by_tool = {result["function"]: result["by_source"] for result in results}
+    own, other = by_tool["expand_community"]
+    fine, coarse = by_tool["search_neighbors"]
+    assert own["status"] == "invalid_center"
+    assert fine["status"] == ("fine_budget_exhausted" if expand_first else "ok")
+    assert other["status"] == ("ok" if expand_first else "fine_budget_exhausted")
+    assert coarse["executed"] and coarse["status"] == "ok"
+    assert all(result["budget"] == 4 and result["fine_grained_budget"] == 0 for result in results)
+    assert final["counts"]["graph_tool_calls"] == 2
+    assert final["counts"]["fine_center_queries"] + final["counts"]["community_calls"] == 1
+    assert final["counts"]["invalid_queries"] == final["counts"]["skipped_queries"] == 1
+    final["counts"]["model_rounds"] += 1
+    final, results = pack(data, config, [call("search_neighbors", search("C:1"), id="next_coarse")], final)
+    assert results[0]["by_source"][0]["executed"]
+    assert results[0]["budget"] == 3 and results[0]["fine_grained_budget"] == 0
 
 
 @pytest.mark.parametrize("predict_fits", [True, False])

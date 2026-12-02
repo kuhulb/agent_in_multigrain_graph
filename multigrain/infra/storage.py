@@ -261,7 +261,7 @@ def result_for_task(db, key, task, include_trace=True):
                     counts["reason_anomalies"] += reason_issue(args) is not None
         result["first_action"] = state.get("first_action")
     protocol_row = db.execute("SELECT value FROM meta WHERE key='agent_protocol'").fetchone()
-    if protocol_row and json.loads(protocol_row[0]) in ("multigrain-agent-v4.1", "multigrain-agent-v4.2", "multigrain-agent-v4.5", "multigrain-agent-v4.5.1"):
+    if protocol_row and json.loads(protocol_row[0]) in ("multigrain-agent-v4.1", "multigrain-agent-v4.2", "multigrain-agent-v4.5", "multigrain-agent-v4.5.1", "multigrain-agent-v4.5.2"):
         protocol = {
             "accepted_standard_search_calls": 0, "accepted_compatible_search_calls": 0,
             "requested_subqueries_in_accepted_calls": 0, "pair_structure_errors": 0,

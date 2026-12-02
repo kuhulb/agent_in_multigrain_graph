@@ -226,6 +226,7 @@ def test_concurrent_workers_compute_one_vector_per_key(v45, monkeypatch):
 def test_target_semantics_across_centers_and_granularities(v45, monkeypatch):
     data, config = v45
     config["AGENT_RETRIEVAL_MODE"] = "semantic"
+    config["AGENT_MULTI_MAX_FINE_QUERIES"] = "3"
     monkeypatch.setattr(ranker, "PPRCache", lambda *_: pytest.fail("semantic mode created PPR"))
     state = sample(data, config, rounds=1)["state"]
     state["seen_fine"].extend([1, 3])
@@ -431,6 +432,26 @@ def test_failure_is_persisted_without_semantic_fallback_or_graph_budget(
         assert row["ppr"]["residual_l1"] > 0
 
 
+def test_later_ppr_failure_rolls_back_a_successful_fine_source(v45, tmp_path, monkeypatch):
+    data, config = v45
+    data["vectors"]["coarse"][1, 0] = np.nan
+    task = sample(data, config)
+    store = Store(tmp_path / "experiment.sqlite")
+    store.save_task("sample", task)
+    request = call("search_neighbors", {"search": [["F:0", 1], ["C:0", 1]], "reason": "Test rollback"})
+    monkeypatch.setattr(agent_loop, "request_model", lambda *_: (native_response([request]), "mock"))
+    schemas = agent_protocol.tool_schemas(CLASSES, config, mode="multi")
+    agent_loop.handle_round(store, "sample", task, data, config, CLASSES, schemas, one_token)
+    saved = store.task("sample")
+    assert saved["status"] == "data_failure" and saved["state"]["seen_fine"] == [0]
+    event = json.loads(store.db.execute("SELECT data FROM events").fetchone()[0])
+    assert [r["status"] for r in event["retrieval"]] == ["rolled_back", "retrieval_error"]
+    assert event["retrieval"][0]["ppr"]["compute_seconds"] is not None
+    assert event["remaining_before"] == event["remaining_after"]
+    assert event["remaining_after"]["graph_tool_calls"] == 6
+    assert event["remaining_after"]["fine_grained_queries"] == 2
+
+
 @pytest.mark.parametrize("problem,error", [
     (None, None), ("zero", "Unnormalized"), ("nan", "Invalid coarse vector block"),
     ("dimension", "dimensions do not match"), ("missing", "Incomplete fine vectors"),
@@ -556,7 +577,7 @@ def test_modes_have_identical_schema_and_initial_evidence(v45, mode):
 def test_completed_source_is_restored_from_sqlite_and_other_operation_stays_available(v45, tmp_path):
     data, config = v45
     state = sample(data, config, rounds=1)["state"]
-    final, _, _ = execute(data, config, state, [call("search_neighbors", search("C:0", 1))])
+    final, _, _ = execute(data, config, state, [call("search_neighbors", search("C:0", 2))])
     path = tmp_path / "experiment.sqlite"
     store = Store(path)
     store.save_task("fixture", {"status": "running", "state": final})
@@ -567,9 +588,9 @@ def test_completed_source_is_restored_from_sqlite_and_other_operation_stays_avai
     recovered["counts"]["model_rounds"] += 1
     _, results, trace = execute(data, config, recovered, [
         call("search_neighbors", search("c:0", 9)),
-        call("expand_community", search("C:0", 2), id="members"),
+        call("expand_community", search("C:1", 2), id="members"),
     ])
     assert results[0]["by_source"][0]["status"] == "duplicate_source_query"
     assert trace[0]["execution_attempts"] == 0
     assert results[1]["by_source"][0]["status"] == "ok"
-    assert refs(results[1]["by_source"][0]) == ["F:0", "F:1"]
+    assert refs(results[1]["by_source"][0]) == ["F:2", "F:3"]
