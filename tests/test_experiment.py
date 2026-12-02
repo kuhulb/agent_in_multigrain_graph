@@ -9,6 +9,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import main
+from multigrain.agent import loop as agent_loop
+from multigrain.experiment import plan as experiment_plan, runner
+from multigrain.infra import config as infra_config
 from build_coarse_graph import chunk_ranges, load_raw_graph, make_coarse, summarize_pack
 from evaluate import evaluate_rows
 from experiment_io import Store, request_model, usage_for, write_jsonl
@@ -419,7 +422,7 @@ def test_mixed_valid_prediction_skips_search_and_duplicate_same_prediction(data,
         call("predict", {"reason": "x" * 2000, "prediction": "a"}, id="predict"),
         call("predict", {"prediction": "a"}, id="duplicate"),
     ]
-    monkeypatch.setattr(main, "request_model", lambda *_: (native_response(calls), "attempt"))
+    monkeypatch.setattr(agent_loop, "request_model", lambda *_: (native_response(calls), "attempt"))
     task = sample(data, config)
     store = Store(tmp_path / "experiment.sqlite")
     main.handle_round(store, "sample", task, data, config, CLASSES,
@@ -648,7 +651,7 @@ def test_round_thirteen_can_query_and_fourteen_must_predict(data, config, tmp_pa
         args = search("F:0") if query else {"prediction": "a", "reason": "existing evidence"}
         return native_response([call("search_neighbors" if query else "predict", args, id=f"c{step}")]), str(step)
 
-    monkeypatch.setattr(main, "request_model", fake)
+    monkeypatch.setattr(agent_loop, "request_model", fake)
     store = Store(tmp_path / "test.sqlite")
     main.handle_round(store, "t", task, data, config, CLASSES, schemas, one_token)
     assert task["status"] == "running" and task["state"]["counts"]["graph_tool_calls"] == 1
@@ -692,7 +695,7 @@ def test_invalid_batch_item_returns_normal_feedback_without_repair(data, config,
         batch = calls if step == 1 else [call("predict", {"prediction":"a", "reason":"done"}, id="p")]
         return native_response(batch), "attempt"
 
-    monkeypatch.setattr(main,"request_model", fake)
+    monkeypatch.setattr(agent_loop, "request_model", fake)
     store = Store(tmp_path / "audit.sqlite")
     schemas = main.tool_schemas(CLASSES, config, mode="multi")
     for _ in range(2):
@@ -759,7 +762,6 @@ def test_evaluation_import_never_initializes_torch():
 
 @pytest.fixture
 def remote_config(tmp_path, monkeypatch):
-    import experiment_io
 
     public = tmp_path / "experiment.env"
     public.write_text("AGENT_MODEL_MODE=api\nGRAPH_MODEL_MODE=local\n")
@@ -775,7 +777,7 @@ def remote_config(tmp_path, monkeypatch):
         "AGENT_API_CONTEXT_WINDOW_TOKENS=32768\n"
     )
     profile.chmod(0o600)
-    monkeypatch.setattr(experiment_io, "REMOTE_API_PATH", profile)
+    monkeypatch.setattr(infra_config, "REMOTE_API_PATH", profile)
     return public, profile
 
 
@@ -1035,7 +1037,7 @@ def test_eval_rejects_duplicate_truth_even_if_prediction_matches_last_row():
 
 
 def test_selective_evaluation_uses_consistent_read_snapshot(tmp_path, monkeypatch):
-    import evaluate as evaluation
+    from multigrain.evaluation import evaluate as evaluation
     from experiment_io import digest, write_json
 
     labels = {"classes": CLASSES, "targets": [{"fine_id": t, "truth": "a"} for t in (0, 1, 2)]}
@@ -1446,8 +1448,8 @@ def test_v40_mocked_http_end_to_end_and_exports(data, config, tmp_path, monkeypa
         _remote_identity="fixture-deployment",
         _remote={"stage":"AGENT", "base_url":"https://v40.fixture.invalid/v1", "key":"synthetic-only"},
     )
-    monkeypatch.setattr(main, "load_search_data", lambda *_: data)
-    monkeypatch.setattr(main, "load_evaluation_labels", lambda *_: (classes, rows, sources))
+    monkeypatch.setattr(runner, "load_search_data", lambda *_: data)
+    monkeypatch.setattr(experiment_plan, "load_evaluation_labels", lambda *_: (classes, rows, sources))
     with pytest.raises(ConfigFailure, match="Verified cache isolation"):
         main.run(config)
     assert not (tmp_path / "runs").exists()

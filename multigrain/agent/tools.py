@@ -1,0 +1,163 @@
+"""Multigrain agent tools."""
+
+from __future__ import annotations
+
+import re
+
+from multigrain.agent.protocol import CallError
+from multigrain.agent.state import (
+    evidence,
+    parse_ref,
+    ref,
+    remaining,
+    source_nodes,
+    source_progress,
+)
+from multigrain.infra.config import integer
+
+
+def target_similarity(data, state, level, node):
+    return float(data["vectors"][level][node] @ data["vectors"]["fine"][state["target_id"]])
+
+
+def result_shell(call):
+    return {
+        "ok": False,
+        "function": call["name"],
+        "by_source": [],
+        "new_evidence": [],
+        "already_read": [],
+        "spent": {"graph_tool_calls": 0, "center_queries": 0, "evidence_chars": 0},
+        "state_delta": None,
+        "error": None,
+    }
+
+
+def source_result(source, status, *, message=None, total=None, has_more=False, items=(), executed=False):
+    return {
+        "source": source,
+        "status": status,
+        "message": message,
+        "total_count": total,
+        "returned_count": len(items),
+        "items": list(items),
+        "has_more": has_more,
+        "executed": executed,
+    }
+
+
+def query(data, state, start, call, args, c, step, used, retrieval, trace, limit=None):
+    expand = call["name"] == "expand_community"
+    field = "community" if expand else "center"
+    src = args.get(field) if isinstance(args, dict) else None
+    src = src if isinstance(src, str) else None
+    if not isinstance(args, dict) or set(args) - {field, "k"} or field not in args:
+        raise CallError("invalid_args", "Invalid query center." if not isinstance(args, dict) or field not in args else "Invalid k.")
+    k = args.get("k")
+    if type(k) is not int or not integer(c, "AGENT_MIN_K", 1, 1) <= k <= integer(c, "AGENT_MAX_K", 10, 1):
+        raise CallError("invalid_args", "Invalid k.")
+    if src is None or not re.fullmatch(r"[FC]:(0|[1-9][0-9]*)", src):
+        raise CallError("invalid_center", "Invalid query center.")
+    level = "fine" if src.startswith("F:") else "coarse"
+    if expand and level != "coarse":
+        raise CallError("invalid_center", "Invalid query center.")
+    mode = start["mode"]
+    if (
+        (mode == "fine_only" and (expand or level != "fine"))
+        or (mode == "coarse_only" and (expand or level != "coarse"))
+    ):
+        raise CallError("mode_forbidden", "Invalid query center.")
+    if src not in start["first_seen_step"]:
+        raise CallError("invalid_center", f"Node {src} has not been seen.")
+    _, node = parse_ref(src, data)
+    key = (call["name"], src)
+    if key in used:
+        raise CallError("duplicate", f"Duplicate query for {src}.")
+    used.add(key)
+
+    rows = data["members"][node] if expand else data[level + "_adj"][node]
+    progress, progress_key = source_progress(state, level, node, expand)
+    candidates = source_nodes(data, state, level, node, expand)
+    result_level = "fine" if expand else level
+    trace.update(granularity=result_level, candidate_count=len(candidates))
+    if not candidates and progress_key in progress:
+        return source_result(src, "exhausted", total=len(rows)), [], []
+    if not remaining(state, c)["graph_tool_calls"]:
+        raise CallError("budget_exhausted", "Search budget exhausted.")
+
+    visible = state["seen_fine" if result_level == "fine" else "seen_coarse"]
+    seen = set(visible)
+    ranked, scores = retrieval.rank(
+        state["target_id"], result_level, (call["name"], src), candidates,
+        lambda n: target_similarity(data, state, result_level, n), trace,
+    )
+    if retrieval.settings.debug_candidates and "candidates" not in trace:
+        trace["candidates"] = [
+            {"ref": ref(result_level, n), **scores[n]} for n in ranked
+        ]
+    selected = ranked[:k if limit is None else min(k, limit)]
+    status = "partial" if len(selected) < min(k, len(candidates)) else "ok"
+    source_key = f"{'expand' if expand else 'search'}:{level}:{node}"
+    if candidates and not selected:
+        state["blocked"][source_key] = len(state["first_seen_step"])
+        return source_result(src, "context_limited", total=len(rows), has_more=True), [], []
+    state["blocked"].pop(source_key, None)
+    if not candidates:
+        status = "empty"
+
+    new, known, items = [], [], []
+    for n in selected:
+        node_ref = ref(result_level, n)
+        item = {"ref": node_ref, "similarity_to_target": scores[n]["semantic_raw"]}
+        if not expand:
+            item["weight"] = rows[n] if level == "coarse" else 1
+        if retrieval.settings.expose_structural_scores_to_agent:
+            item.update(semantic_score=scores[n]["semantic_raw"],
+                        structural_score=scores[n]["structural_normalized"])
+        items.append(item)
+        if n in seen:
+            known.append({
+                "ref": node_ref, "status": "already_read",
+                "first_seen_step": state["first_seen_step"][node_ref],
+            })
+            continue
+        entry = evidence(data, state, result_level, n)
+        new.append(entry)
+        visible.append(n)
+        state["first_seen_step"][node_ref] = step
+        state["counts"]["retrieved_chars"] += len(entry["text"])
+    visible.sort()
+    progress[progress_key] = sorted(set(progress.get(progress_key, [])) | set(selected))
+    counts = state["counts"]
+    counts["graph_tool_calls"] += 1
+    counts["returned_relations"] += len(selected)
+    counts["seen_relations"] += len(known)
+    previous = state.get("last_search_granularity")
+    counts["granularity_switches"] += previous is not None and previous != result_level
+    state["last_search_granularity"] = result_level
+    if expand:
+        counts["community_calls"] += 1
+        if node not in state["opened_communities"]:
+            state["opened_communities"].append(node)
+    else:
+        counts["center_queries"] += 1
+        counts[level + "_center_queries"] += 1
+        if node not in state["queried_centers"][level]:
+            state["queried_centers"][level].append(node)
+        if level == "coarse":
+            counts["new_coarse_nodes"] += len(new)
+            state["coarse_search_attempted"] = True
+            state["coarse_evidence_delivered"] |= bool(new)
+    if result_level == "fine":
+        state["first_fine_request_round"] = state["first_fine_request_round"] or step
+        counts["new_fine_nodes"] += len(new)
+        if new:
+            state["first_new_fine_round"] = state["first_new_fine_round"] or step
+    trace["returned"] = [
+        {"ref": ref(result_level, n), "already_read": n in seen, **scores[n]} for n in selected
+    ]
+    trace["new_count"] = len(new)
+    return source_result(
+        src, status, total=len(rows), has_more=bool(source_nodes(data, state, level, node, expand)),
+        items=items, executed=True,
+    ), new, known

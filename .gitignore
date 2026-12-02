@@ -30,3 +30,5 @@ __pycache__/
 docs/development_spec.md
 .idea/
 .vscode/
+
+workspace/

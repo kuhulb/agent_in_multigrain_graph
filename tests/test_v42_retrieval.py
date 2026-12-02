@@ -10,6 +10,8 @@ import numpy as np
 import pytest
 
 import main
+from multigrain.agent import loop as agent_loop
+from multigrain.retrieval import cache as ppr_cache, ranking as ranker
 import retrieval as ranking
 import test_experiment
 from experiment_io import ConfigFailure, Store
@@ -201,7 +203,7 @@ def test_concurrent_workers_compute_one_vector_per_key(v42, monkeypatch):
             calls.append(args[2])
         return original(*args)
 
-    monkeypatch.setattr(ranking, "personalized_pagerank", counted)
+    monkeypatch.setattr(ppr_cache, "personalized_pagerank", counted)
 
     def query(_):
         barrier.wait(timeout=5)
@@ -217,7 +219,7 @@ def test_concurrent_workers_compute_one_vector_per_key(v42, monkeypatch):
 def test_target_semantics_across_centers_and_granularities(v42, monkeypatch):
     data, config = v42
     config["AGENT_RETRIEVAL_MODE"] = "target_semantic"
-    monkeypatch.setattr(ranking, "PPRCache", lambda *_: pytest.fail("semantic mode created PPR"))
+    monkeypatch.setattr(ranker, "PPRCache", lambda *_: pytest.fail("semantic mode created PPR"))
     state = sample(data, config, rounds=1)["state"]
     state["seen_fine"].extend([1, 3])
     state["seen_coarse"].append(1)
@@ -356,7 +358,7 @@ def test_round_integration_obeys_permissions_and_allows_prediction(
             assert "PPR rank" not in (message.get("content") or "")
         return native_response(next(pending)), "mock"
 
-    monkeypatch.setattr(main, "request_model", respond)
+    monkeypatch.setattr(agent_loop, "request_model", respond)
     schemas = main.tool_schemas(CLASSES, config, mode=mode)
     status, _ = main.run_sample_turns(
         store, "sample", data, config, CLASSES, schemas, one_token, retrieval=retrieval,
@@ -383,7 +385,7 @@ def test_direct_prediction_and_empty_candidates_do_not_compute_ppr(v42, tmp_path
     task = sample(data, config)
     store.save_task("sample", task)
     prediction = call("predict", {"prediction": "a", "reason": "enough"})
-    monkeypatch.setattr(main, "request_model", lambda *_: (native_response([prediction]), "mock"))
+    monkeypatch.setattr(agent_loop, "request_model", lambda *_: (native_response([prediction]), "mock"))
     main.handle_round(store, "sample", task, data, config, CLASSES,
                       main.tool_schemas(CLASSES, config, mode="multi"), one_token, retrieval=retriever)
     assert store.task("sample")["status"] == "submitted"
@@ -405,7 +407,7 @@ def test_failure_is_persisted_without_semantic_fallback_or_graph_budget(
     else:
         data["vectors"]["coarse"][1, 0] = np.nan
     request = call("search_neighbors", search("C:0", 2))
-    monkeypatch.setattr(main, "request_model", lambda *_: (native_response([request]), "mock"))
+    monkeypatch.setattr(agent_loop, "request_model", lambda *_: (native_response([request]), "mock"))
     main.handle_round(store, "sample", task, data, config, CLASSES,
                       main.tool_schemas(CLASSES, config, mode="multi"), one_token)
     saved = store.task("sample")
