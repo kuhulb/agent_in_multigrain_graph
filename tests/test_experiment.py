@@ -20,7 +20,7 @@ from experiment_io import Store, request_model, usage_for, write_jsonl
 @pytest.fixture
 def config():
     return {
-        "AGENT_RETRIEVAL_MODE": "legacy",
+        "AGENT_RETRIEVAL_MODE": "semantic",
         "AGENT_MAX_GRAPH_TOOL_CALLS": "6",
         "AGENT_MAX_MODEL_ROUNDS": "14",
         "AGENT_MAX_SEARCH_CALLS_PER_ROUND": "4",
@@ -246,7 +246,7 @@ def test_multi_allows_each_graph_action_on_first_round(data, config, name, args,
     assert final["counts"]["graph_tool_calls"] == 1
 
 
-def test_mixed_queries_validate_individually_and_can_page_next_round(data, config):
+def test_mixed_queries_validate_individually_and_reject_completed_source_next_round(data, config):
     calls = [call("search_neighbors", {"queries": [
         {"center": "F:0", "k": 1}, {"center": "F:1", "k": 1},
         {"center": "C:0", "k": 1}, {"center": "C:0", "k": 1},
@@ -254,7 +254,7 @@ def test_mixed_queries_validate_individually_and_can_page_next_round(data, confi
     ]})]
     state, results = pack(data, config, calls)
     assert [r["status"] for r in results[0]["by_source"]] == [
-        "ok", "invalid_center", "ok", "duplicate", "round_limit",
+        "ok", "invalid_center", "ok", "duplicate_source_query", "round_limit",
     ]
     assert state["counts"]["graph_tool_calls"] == 2
     assert state["counts"]["duplicate_queries"] == 1
@@ -264,7 +264,8 @@ def test_mixed_queries_validate_individually_and_can_page_next_round(data, confi
         {"center": "C:0", "k": 1}, {"center": "F:1", "k": 10},
     ]}, id="next")
     _, results = pack(data, config, [next_call], state)
-    assert [r["ref"] for r in results[0]["new_evidence"]] == ["C:2", "F:2", "F:4"]
+    assert results[0]["by_source"][0]["status"] == "duplicate_source_query"
+    assert [r["ref"] for r in results[0]["new_evidence"]] == ["F:2", "F:4"]
     assert refs(results[0]["by_source"][1]) == ["F:0", "F:2", "F:4"]
     assert [r["ref"] for r in results[0]["already_read"]] == ["F:0"]
 
@@ -304,9 +305,9 @@ def test_neighbors_keep_shared_edges_and_duplicate_feedback(data, config):
     final, results = pack(data, config, calls, state)
     rows = results[0]["by_source"]
     assert [refs(row) for row in rows] == [["F:1"], ["F:1", "F:3"], [], []]
-    assert [row["status"] for row in rows] == ["ok", "ok", "duplicate", "invalid_args"]
+    assert [row["status"] for row in rows] == ["ok", "ok", "duplicate_source_query", "invalid_args"]
     wire = final["messages"][-1]["content"]
-    assert wire.index("Neighbors of F:0") < wire.index("Neighbors of F:2") < wire.index("Duplicate query for F:0.")
+    assert wire.index("Neighbors of F:0") < wire.index("Neighbors of F:2") < wire.index("F:0 was already queried with this tool.")
     assert wire.count(data["fine_texts"][1]) == 1 and "F:1 (seen)" in wire
     assert rows[1]["items"][1]["weight"] == 1
     assert results[0]["state_delta"]["new_refs"] == ["F:1", "F:3"]
@@ -325,14 +326,15 @@ def test_members_preserve_unrounded_order_ties_and_count_after_mixed_calls(data,
     final, results = pack(data, config, calls)
     row = results[0]["by_source"][0]
     assert refs(row) == ["F:0", "F:2", "F:3", "F:1"]
-    assert row["remaining"] == 1 and row["total_count"] == 5
+    assert row["remaining"] == 0 and not row["has_more"] and row["total_count"] == 5
     assert row["items"][1]["similarity_to_target"] == 0.81248
     assert final["messages"][-2]["content"].count("Similarity: 0.812") == 3
     final["counts"]["model_rounds"] += 1
     _, results = pack(data, config, [
         call("expand_community", {"queries": [{"community": "C:0", "k": 2}]}, id="page2"),
     ], final)
-    assert refs(results[0]["by_source"][0]) == ["F:4"]
+    assert refs(results[0]["by_source"][0]) == []
+    assert results[0]["by_source"][0]["status"] == "duplicate_source_query"
 
 
 def test_coarse_ranking_ignores_weight_and_preserves_internal_metadata(data, config):
@@ -348,7 +350,7 @@ def test_coarse_ranking_ignores_weight_and_preserves_internal_metadata(data, con
     assert result["new_evidence"][0]["structure"]["summary_source"] == "paper_fallback"
     wire = final["messages"][-1]["content"]
     assert wire.startswith("Neighbors of C:0\n\nC:1\nSimilarity: 0.900")
-    assert wire.endswith("Remaining neighbors: 0\n\nRemaining budget: 0")
+    assert wire.endswith("Remaining budget: 0")
     assert "Members: 2" in wire and not any(x in wire for x in ("weight", "density", "paper_fallback", "|"))
     assert result["state_delta"]["allowed_tools"] == ["predict"]
 
@@ -359,17 +361,18 @@ def test_empty_uses_budget_exhausted_and_skipped_do_not(data, config):
     state, results = pack(data, config, [call("search_neighbors", search("F:0"))])
     row = results[0]["by_source"][0]
     assert row["status"] == "empty" and row["executed"]
-    assert "No remaining neighbors." in state["messages"][-1]["content"]
+    assert "No neighbors." in state["messages"][-1]["content"]
     state["counts"]["model_rounds"] += 1
     calls = [
         call("search_neighbors", {"queries": [{"center": "F:0", "k": 1}, {"center": "C:0", "k": 1}]}),
         call("expand_community", {"queries": [{"community": "C:0", "k": 1}]}, id="new", index=1),
     ]
     final, results = pack(data, config, calls, state)
-    assert [r["status"] for r in results[0]["by_source"]] == ["exhausted", "ok"]
+    assert [r["status"] for r in results[0]["by_source"]] == ["duplicate_source_query", "ok"]
     assert results[1]["by_source"][0]["status"] == "budget_exhausted"
     assert final["counts"]["graph_tool_calls"] == 2
-    assert final["counts"]["empty_queries"] == 2 and final["counts"]["skipped_queries"] == 1
+    assert final["counts"]["empty_queries"] == final["counts"]["duplicate_source_queries"] == 1
+    assert final["counts"]["skipped_queries"] == 1
 
 
 def test_capacity_rollback_does_not_pollute_seen(data, config):
@@ -396,10 +399,10 @@ def test_capacity_keeps_delivered_prefix_and_releases_deferred_budget(data, conf
     assert not state["neighbor_sent"].get("fine:0")
     assert state["counts"]["graph_tool_calls"] == 1
     wire = state["messages"][-1]["content"]
-    assert "Insufficient context capacity.\n\nRemaining neighbors: 1" in wire
+    assert "Insufficient context capacity." in wire
 
 
-def test_partial_response_preserves_undelivered_candidates(data, config):
+def test_partial_response_commits_source_without_paging(data, config):
     data["fine_adj"][0] = [1, 2]
     state = main.make_sample_state(data, 0, "fine_only", CLASSES, config)
     state["counts"]["model_rounds"] = 1
@@ -411,7 +414,7 @@ def test_partial_response_preserves_undelivered_candidates(data, config):
 
     final, results = pack(data, config, [call("search_neighbors", search("F:0", 2))], state, counter)
     row = results[0]["by_source"][0]
-    assert refs(row) == ["F:1"] and row["status"] == "partial" and row["remaining"] == 1
+    assert refs(row) == ["F:1"] and row["status"] == "partial" and not row["has_more"] and row["remaining"] == 0
     assert "Partial results due to context capacity." in final["messages"][-1]["content"]
     assert final["neighbor_sent"]["fine:0"] == [1] and final["seen_fine"] == [0, 1]
 
@@ -494,7 +497,7 @@ def test_initial_api_payload_keeps_evidence_and_allows_direct_prediction(
     }
     assert system == (
         "Your task is to classify the target node into one of the candidate classes.\n\n"
-        f"{strategies[mode]}\n\nProvide a brief reason in English for each action.\n\n"
+        f"{strategies[mode]}\n\nQuery each source only once per operation. Choose k to include both new and already seen nodes.\n\nProvide a brief reason in English for each action.\n\n"
         "Candidate classes:\na: A\nb: B"
     )
     target_and_rest = user.split("\n\n", 1)[0]
@@ -633,7 +636,7 @@ def test_capacity_never_skips_overlarge_first_candidate(data, config):
                              for m in messages if m["role"] == "tool") else 1
     final, results = pack(data, config, [call("search_neighbors", search("F:1", 3))], state, counter)
     row = results[0]["by_source"][0]
-    assert refs(row) == ["F:0"] and row["remaining"] == 2 and row["status"] == "partial"
+    assert refs(row) == ["F:0"] and row["remaining"] == 0 and not row["has_more"] and row["status"] == "partial"
     assert final["neighbor_sent"]["fine:1"] == [0] and final["seen_fine"] == [0, 1]
 
 
@@ -1414,7 +1417,7 @@ def test_historical_target_only_is_read_only_and_new_mode_is_rejected(data, conf
     assert store.meta("commit_seq") == seq
 
 
-@pytest.mark.parametrize("retrieval_mode", ["legacy", "target_ppr"])
+@pytest.mark.parametrize("retrieval_mode", ["semantic", "semantic_ppr"])
 def test_v40_mocked_http_end_to_end_and_exports(data, config, tmp_path, monkeypatch, retrieval_mode):
     import os
     from collections import Counter
@@ -1570,7 +1573,7 @@ def test_v40_mocked_http_end_to_end_and_exports(data, config, tmp_path, monkeypa
                   .read_text(encoding="utf-8").splitlines()]
     traces = [trace for event in trajectory for trace in event.get("retrieval", [])]
     assert traces and {trace["retrieval_mode"] for trace in traces} == {retrieval_mode}
-    assert any("ppr" in trace for trace in traces) == (retrieval_mode == "target_ppr")
+    assert any("ppr" in trace for trace in traces) == (retrieval_mode == "semantic_ppr")
     snapshots = {r["payload_ordered_json"] for r in exported}
     assert all(ordered_json({**json.loads(wire), "model": "<remote>"}) in snapshots for wire in first.values())
     assert manifest["evaluation_input_sha256"] == digest(read_json(folder / "evaluation_inputs.json"))
@@ -1597,7 +1600,7 @@ def test_v40_mocked_http_end_to_end_and_exports(data, config, tmp_path, monkeypa
     evaluation = next((second_folder / "evaluations").glob("*/*/eval_config.json"))
     assert read_json(evaluation)["cache_isolation"] == shared
     example_dir = os.environ.get("V40_ACCEPTANCE_OUTPUT")
-    if example_dir and retrieval_mode == "legacy":
+    if example_dir and retrieval_mode == "semantic":
         out = Path(example_dir)
         out.mkdir(parents=True, exist_ok=True)
         for mode, wire in first.items():

@@ -9,7 +9,6 @@ from multigrain.agent.prompts import MODES
 from multigrain.infra.config import integer
 from multigrain.infra.errors import ConfigFailure
 from multigrain.infra.files import ordered_json, reason_issue
-from multigrain.retrieval.settings import RetrievalSettings
 
 
 AGENT_TOOL_CHOICE = "required"
@@ -74,17 +73,13 @@ def tool_schemas(classes, c=None, *, mode):
             },
         }
 
-    rank_description = (
-        "relevance to the target node"
-        if RetrievalSettings.from_config(c).mode == "target_ppr"
-        else "cosine similarity to the target node"
+    description = (
+        f"Retrieve 1-hop neighbors of previously seen {subject}, ranked by relevance to the target node. "
     )
-    description = f"Retrieve 1-hop neighbors of previously seen {subject}, ranked by {rank_description}. "
     if mode == "multi":
         description += "F: denotes a fine-grained node and C: denotes a coarse-grained node. "
     description += (
-        "Previously seen nodes are referenced by ID without repeating their text. Repeated searches "
-        "retrieve the next ranked neighbors not yet returned for that node."
+        "Previously seen nodes count toward k and are referenced by ID. Query each node only once with this tool."
     )
     tools = [schema(
         "search_neighbors", description, "search",
@@ -100,8 +95,8 @@ def tool_schemas(classes, c=None, *, mode):
         tools.append(schema(
             "expand_community",
             "Retrieve fine-grained member nodes of previously seen coarse-grained nodes, ranked by "
-            f"{rank_description}. Previously seen nodes are referenced by ID without "
-            "repeating their text. Repeated searches retrieve the next ranked members not yet returned for that node.",
+            "relevance to the target node. Previously seen nodes count toward k and are referenced by ID. "
+            "Expand each community only once.",
             "search", search_schema(
                 "A list of [node ID, k] pairs. Use coarse-grained node IDs (C:) seen before this round. "
                 "Each pair retrieves up to k member nodes, including previously seen members. Choose k "

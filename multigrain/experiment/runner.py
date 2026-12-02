@@ -60,7 +60,7 @@ from multigrain.infra.storage import Store
 from multigrain.retrieval.cache import PPRCache
 from multigrain.retrieval.ranking import Retrieval
 from multigrain.retrieval.settings import RetrievalSettings
-from multigrain.version import AGENT_ALGORITHM, VERSION
+from multigrain.version import AGENT_ALGORITHM, QUERY_PROTOCOL_VERSION, VERSION
 
 
 def verify_tool_capability(store, c, classes, schemas, counter):
@@ -170,7 +170,7 @@ def run_tasks(store, plan, data, c, classes, schemas, counter):
     queue = {key: 0.0 for key in plan if statuses[key] in eligible}
     cycles = {}
     retrieval_settings = RetrievalSettings.from_config(c)
-    ppr_cache = PPRCache(data) if retrieval_settings.mode == "target_ppr" else None
+    ppr_cache = PPRCache(data) if retrieval_settings.mode == "semantic_ppr" else None
     for key in queue:
         if statuses[key] == "retry_pending":
             queue[key] = store.task(key).get("next_retry_at", 0)
@@ -341,7 +341,7 @@ def run(c, *, capability_only=False):
         store.pin("prompt_schema", digest({
             "system": prompts, "ordered_schema": schema_hash,
             "retry_prompts": [RETRY_PROMPT, SEARCH_RETRY_PROMPT, PREDICTION_RETRY_PROMPT],
-            "normalization": NORMALIZATION_VERSION,
+            "normalization": NORMALIZATION_VERSION, "query_protocol": QUERY_PROTOCOL_VERSION,
             "schema_variant": c.get("AGENT_SEARCH_SCHEMA_VARIANT", "prefix_items"),
             "rendering_and_execution": AGENT_ALGORITHM, "cache_mechanism": isolation["mechanism"],
             "tool_choice": AGENT_TOOL_CHOICE, "thinking": AGENT_THINKING,
@@ -392,6 +392,7 @@ def run(c, *, capability_only=False):
                 "search_schema_variant": c.get("AGENT_SEARCH_SCHEMA_VARIANT", "prefix_items"),
                 "retrieval": asdict(retrieval),
                 "normalization_version": NORMALIZATION_VERSION,
+                "query_protocol_version": QUERY_PROTOCOL_VERSION,
                 "renderer_version": "v4.0",
                 "dynamic_disclosure_version": "v4.0",
                 "tool_choice": AGENT_TOOL_CHOICE,

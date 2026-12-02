@@ -24,7 +24,7 @@ class Retrieval:
         self.data = data
         self.settings = settings
         self.cache = cache
-        if cache is None and settings.mode == "target_ppr":
+        if cache is None and settings.mode == "semantic_ppr":
             self.cache = PPRCache(data)
         self.vectors = {}
         self.rankings = {}
@@ -38,11 +38,11 @@ class Retrieval:
             semantic = {node: similarity(node) for node in candidates}
         except (KeyError, IndexError, ValueError, TypeError) as error:
             raise RetrievalError("INVALID_EMBEDDING", "Missing or incompatible retrieval vector") from error
-        if self.settings.mode != "legacy" and not all(np.isfinite(s) for s in semantic.values()):
+        if not all(np.isfinite(s) for s in semantic.values()):
             raise RetrievalError("INVALID_EMBEDDING", "Nonfinite semantic similarity")
         semantic_seconds = perf_counter() - started
         trace["ranking_seconds"] = semantic_seconds
-        if candidates and self.settings.mode == "target_ppr":
+        if candidates and self.settings.mode == "semantic_ppr":
             restart = target
             if level == "coarse":
                 try:

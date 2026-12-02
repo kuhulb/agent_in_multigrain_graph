@@ -68,11 +68,10 @@ def source_progress(state, level, node, expand):
     return state["neighbor_sent"], f"{level}:{node}"
 
 
-def source_nodes(data, state, level, node, expand=False):
+def source_nodes(data, level, node, expand=False):
+    """Return all distinct legal candidates in the source graph."""
     values = data["members"][node] if expand else data[level + "_adj"][node]
-    progress, key = source_progress(state, level, node, expand)
-    sent = set(progress.get(key, ()))
-    return [n for n in values if n not in sent]
+    return list(dict.fromkeys(values))
 
 
 def allowed(data, state, c, decision=False):
@@ -90,8 +89,10 @@ def allowed(data, state, c, decision=False):
 
     def available(kind, level, node, expand=False):
         key = f"{kind}:{level}:{node}"
-        return state["blocked"].get(key) != count_seen and bool(
-            source_nodes(data, state, level, node, expand)
+        progress, source = source_progress(state, level, node, expand)
+        return (
+            source not in progress and state["blocked"].get(key) != count_seen
+            and bool(source_nodes(data, level, node, expand))
         )
 
     if mode in ("coarse_only", "multi") and any(

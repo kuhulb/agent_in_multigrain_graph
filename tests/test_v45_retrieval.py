@@ -31,9 +31,9 @@ base_config = test_experiment.config
 
 
 @pytest.fixture
-def v42(base_data, base_config):
+def v45(base_data, base_config):
     data, config = base_data, base_config
-    config["AGENT_RETRIEVAL_MODE"] = "target_ppr"
+    config["AGENT_RETRIEVAL_MODE"] = "semantic_ppr"
     config["EXPERIMENT_ID"] = "fixture"
     data["manifest_hash"] = "fixture-build"
     data["vectors"]["fine"] = np.array([
@@ -82,12 +82,12 @@ def test_invalid_settings(value, key):
 
 def test_settings_defaults_and_round_trip():
     default = settings({})
-    assert default.mode == "target_ppr" and default.semantic_weight == 0.7
+    assert default.mode == "semantic_ppr" and default.semantic_weight == 0.5
     assert default.normalization == "rank" and not default.expose_structural_scores_to_agent
     assert default.ppr == ranking.PPRSettings(0.15, False, 1e-8, 300)
     assert settings(default.env()) == default
-    with pytest.raises(ConfigFailure, match="requires target_ppr"):
-        settings({"AGENT_RETRIEVAL_MODE": "legacy",
+    with pytest.raises(ConfigFailure, match="requires semantic_ppr"):
+        settings({"AGENT_RETRIEVAL_MODE": "semantic",
                   "AGENT_RETRIEVAL_EXPOSE_STRUCTURAL_SCORES_TO_AGENT": "true"})
 
 
@@ -158,8 +158,8 @@ def test_fusion_ties_and_zero_structure(monkeypatch):
     assert order == [1, 0]
 
 
-def test_cache_isolation_and_task_retention(v42):
-    data, config = v42
+def test_cache_isolation_and_task_retention(v45):
+    data, config = v45
     cache = ranking.PPRCache(data, max_entries=1)
     options = settings(config).ppr
     first, trace = cache.get("fine", 0, options)
@@ -190,8 +190,8 @@ def test_cache_isolation_and_task_retention(v42):
     assert second_trace["ppr"]["cache_status"] == "task_hit"
 
 
-def test_concurrent_workers_compute_one_vector_per_key(v42, monkeypatch):
-    data, config = v42
+def test_concurrent_workers_compute_one_vector_per_key(v45, monkeypatch):
+    data, config = v45
     cache = ranking.PPRCache(data)
     original = ranking.personalized_pagerank
     lock = Lock()
@@ -216,15 +216,15 @@ def test_concurrent_workers_compute_one_vector_per_key(v42, monkeypatch):
     assert [info["cache_status"] for _, info in results].count("miss") == 1
 
 
-def test_target_semantics_across_centers_and_granularities(v42, monkeypatch):
-    data, config = v42
-    config["AGENT_RETRIEVAL_MODE"] = "target_semantic"
+def test_target_semantics_across_centers_and_granularities(v45, monkeypatch):
+    data, config = v45
+    config["AGENT_RETRIEVAL_MODE"] = "semantic"
     monkeypatch.setattr(ranker, "PPRCache", lambda *_: pytest.fail("semantic mode created PPR"))
     state = sample(data, config, rounds=1)["state"]
     state["seen_fine"].extend([1, 3])
     state["seen_coarse"].append(1)
     state["first_seen_step"].update({"F:1": 0, "F:3": 0, "C:1": 0})
-    state["neighbor_sent"]["fine:1"] = [0]
+    data["fine_adj"][1] = [2, 4]
     calls = [
         call("search_neighbors", {"search": [["F:1", 2], ["F:3", 2], ["C:0", 1]], "reason": "test"}),
         call("expand_community", search("C:1", 2), id="next"),
@@ -242,21 +242,19 @@ def test_target_semantics_across_centers_and_granularities(v42, monkeypatch):
     assert [r["ref"] for r in expansion["returned"]] == ["F:2", "F:3"]
     assert expansion["returned"][0]["semantic_raw"] == fine["returned"][0]["semantic_raw"]
     assert final["target_id"] == 0 and all("ppr" not in row for row in trace)
-    legacy = {**config, "AGENT_RETRIEVAL_MODE": "legacy"}
-    legacy_final, legacy_results, _ = execute(data, legacy, state, copy.deepcopy(calls))
-    assert legacy_final == final and legacy_results == results
+    ppr_config = {**config, "AGENT_RETRIEVAL_MODE": "semantic_ppr"}
     assert main.tool_schemas(CLASSES, config, mode="multi") == main.tool_schemas(
-        CLASSES, legacy, mode="multi",
+        CLASSES, ppr_config, mode="multi",
     )
 
 
-def test_full_candidate_pool_ranked_before_k_and_each_center_keeps_k(v42):
-    data, config = v42
+def test_full_candidate_pool_ranked_before_k_and_each_center_keeps_k(v45):
+    data, config = v45
     config["AGENT_RETRIEVAL_SEMANTIC_WEIGHT"] = "0.2"
     state = sample(data, config, rounds=1)["state"]
     state["seen_fine"].append(1)
     state["first_seen_step"]["F:1"] = 0
-    state["neighbor_sent"]["fine:1"] = [0]
+    data["fine_adj"][1] = [2, 4]
     retriever = ranking.Retrieval(data, settings(config))
     calls = [call("search_neighbors", {
         "search": [["F:1", 1], ["C:0", 10], ["C:0", 1], ["F:0", 0]], "reason": "test",
@@ -265,7 +263,7 @@ def test_full_candidate_pool_ranked_before_k_and_each_center_keeps_k(v42):
     fine, coarse, dup, bad_k = results[0]["by_source"]
     assert refs(fine) == ["F:4"] and trace[0]["candidate_count"] == 2
     assert refs(coarse) == ["C:1", "C:2"] and [x["weight"] for x in coarse["items"]] == [2, 7]
-    assert dup["status"] == "duplicate" and bad_k["status"] == "invalid_args"
+    assert dup["status"] == "duplicate_source_query" and bad_k["status"] == "invalid_args"
     assert final["counts"]["graph_tool_calls"] == 2 and final["counts"]["returned_relations"] == 3
     assert trace[0]["ppr_restart_id"] == 0 and trace[1]["ppr_restart_id"] == 0
     assert trace[0]["returned"][0]["semantic_raw"] < 0.11
@@ -273,25 +271,27 @@ def test_full_candidate_pool_ranked_before_k_and_each_center_keeps_k(v42):
     assert "fusion_score" not in json.dumps(results) and "PPR rank" not in final["messages"][-1]["content"]
     assert "candidates" not in trace[0]
 
-    # Requery F:1 in the next round and use the coarse node newly disclosed by the prior round.
+    # Reject F:1 in the next round; expansion from the coarse result can reuse its PPR.
     final["counts"]["model_rounds"] += 1
     final, results, trace = execute(data, config, final, [
         call("search_neighbors", search("F:1", 2)),
         call("expand_community", search("C:1", 5), id="expand"),
     ], retriever=retriever)
     fine_ppr = reference(data["fine_adj"], 0)
-    assert refs(results[0]["by_source"][0]) == ["F:2"]
+    assert refs(results[0]["by_source"][0]) == []
+    assert results[0]["by_source"][0]["status"] == "duplicate_source_query"
+    assert trace[0]["execution_attempts"] == 0
     assert trace[1]["granularity"] == "fine" and trace[1]["ppr_restart_id"] == 0
     assert {r["ref"] for r in trace[1]["returned"]} == {"F:2", "F:3"}
     for candidate in trace[1]["returned"]:
         node = int(candidate["ref"][2:])
         assert candidate["structural_raw"] == pytest.approx(fine_ppr[node], abs=1e-8)
-    assert all(row["ppr"]["cache_status"] == "task_hit" for row in trace)
-    assert final["counts"]["seen_relations"] == 1
+    assert trace[1]["ppr"]["cache_status"] == "task_hit"
+    assert final["counts"]["seen_relations"] == 0
 
 
-def test_coarse_ppr_uses_home_not_moved_center_and_supports_coarse_weights(v42):
-    data, config = v42
+def test_coarse_ppr_uses_home_not_moved_center_and_supports_coarse_weights(v45):
+    data, config = v45
     config["AGENT_RETRIEVAL_PPR_USE_EDGE_WEIGHTS"] = "true"
     state = main.make_sample_state(data, 2, "coarse_only", CLASSES, config)
     state["seen_coarse"].append(2)
@@ -304,8 +304,8 @@ def test_coarse_ppr_uses_home_not_moved_center_and_supports_coarse_weights(v42):
         assert row["structural_raw"] == pytest.approx(expected[int(row["ref"][2:])], abs=1e-8)
 
 
-def test_context_replay_keeps_first_ppr_cost_and_only_logs_delivered_prefix(v42):
-    data, config = v42
+def test_context_replay_keeps_first_ppr_cost_and_only_logs_delivered_prefix(v45):
+    data, config = v45
     config["AGENT_RETRIEVAL_EXPOSE_STRUCTURAL_SCORES_TO_AGENT"] = "true"
     config["AGENT_RETRIEVAL_DEBUG_CANDIDATES"] = "true"
     state = sample(data, config, "coarse_only", rounds=1)["state"]
@@ -319,7 +319,7 @@ def test_context_replay_keeps_first_ppr_cost_and_only_logs_delivered_prefix(v42)
         call("search_neighbors", search("C:0", 2)),
     ], counter=counter)
     row = results[0]["by_source"][0]
-    assert row["status"] == "partial" and refs(row) == ["C:1"] and row["remaining"] == 1
+    assert row["status"] == "partial" and refs(row) == ["C:1"] and row["remaining"] == 0 and not row["has_more"]
     assert final["neighbor_sent"] == {"coarse:0": [1]}
     assert "PPR rank (0–1): 0.500" in final["messages"][-1]["content"]
     assert "Similarity: 1.000" in final["messages"][-1]["content"]
@@ -336,9 +336,9 @@ def test_context_replay_keeps_first_ppr_cost_and_only_logs_delivered_prefix(v42)
     ("multi", "C:0", "C:2", {"coarse", "fine"}),
 ])
 def test_round_integration_obeys_permissions_and_allows_prediction(
-    v42, mode, center, forbidden, levels, tmp_path, monkeypatch,
+    v45, mode, center, forbidden, levels, tmp_path, monkeypatch,
 ):
-    data, config = v42
+    data, config = v45
     store = Store(tmp_path / "experiment.sqlite")
     store.save_task("sample", sample(data, config, mode=mode))
     cache = ranking.PPRCache(data)
@@ -372,8 +372,8 @@ def test_round_integration_obeys_permissions_and_allows_prediction(
             if "ppr" in row} == levels
 
 
-def test_direct_prediction_and_empty_candidates_do_not_compute_ppr(v42, tmp_path, monkeypatch):
-    data, config = v42
+def test_direct_prediction_and_empty_candidates_do_not_compute_ppr(v45, tmp_path, monkeypatch):
+    data, config = v45
     data["fine_adj"][0] = []
     retriever = ranking.Retrieval(data, settings(config))
     state = sample(data, config, rounds=1)["state"]
@@ -394,9 +394,9 @@ def test_direct_prediction_and_empty_candidates_do_not_compute_ppr(v42, tmp_path
 
 @pytest.mark.parametrize("failure", ["PPR_NON_CONVERGENCE", "PPR_INVALID_RESTART", "INVALID_EMBEDDING"])
 def test_failure_is_persisted_without_semantic_fallback_or_graph_budget(
-    v42, failure, tmp_path, monkeypatch,
+    v45, failure, tmp_path, monkeypatch,
 ):
-    data, config = v42
+    data, config = v45
     store = Store(tmp_path / "experiment.sqlite")
     task = sample(data, config)
     store.save_task("sample", task)
@@ -429,10 +429,10 @@ def test_failure_is_persisted_without_semantic_fallback_or_graph_budget(
     ("dimension", "dimensions do not match"), ("missing", "Incomplete fine vectors"),
     ("revision", "model revision does not match"),
 ])
-def test_ready_embedding_artifacts_require_shared_space(v42, tmp_path, problem, error):
+def test_ready_embedding_artifacts_require_shared_space(v45, tmp_path, problem, error):
     from experiment_io import VERSION, file_hash
 
-    data, _ = v42
+    data, _ = v45
     files = []
 
     def save(name, value):
@@ -478,10 +478,10 @@ def test_ready_embedding_artifacts_require_shared_space(v42, tmp_path, problem, 
             main.load_search_data(tmp_path)
 
 
-def test_v42_run_rejects_existing_v41_id_before_writing(v42, tmp_path):
+def test_v45_run_rejects_existing_v41_id_before_writing(v45, tmp_path):
     from experiment_io import file_hash
 
-    _, config = v42
+    _, config = v45
     config.update(_base=str(tmp_path), EXPERIMENT_ROOT="runs", AGENT_MODEL_MODE="api",
                   _remote_identity="fixture", AGENT_ALLOW_SHARED_CACHE="true")
     folder = tmp_path / "runs" / config["EXPERIMENT_ID"]
@@ -497,3 +497,49 @@ def test_v42_run_rejects_existing_v41_id_before_writing(v42, tmp_path):
         main.run(config)
     assert (file_hash(db), file_hash(manifest)) == before
     assert not (folder / "launches.jsonl").exists()
+
+
+@pytest.mark.parametrize("seen", [[1, 3], [1, 2, 3, 4, 5]])
+def test_strict_top_five_records_references_without_refilling(v45, seen):
+    data, config = v45
+    config["AGENT_RETRIEVAL_MODE"] = "semantic"
+    data["fine_texts"].extend(["out-of-k 6", "out-of-k 7", "out-of-k 8"])
+    scores = np.linspace(0.9, 0.2, 8)
+    data["vectors"]["fine"] = np.column_stack([
+        np.r_[1, scores], np.r_[0, np.sqrt(1 - scores * scores)],
+    ])
+    data["fine_adj"] = [[1, 2, 3, 3, 4, 5, 6, 7, 8]] + [[]] * 8
+    data["mapping"].extend([0, 0, 0])
+    state = sample(data, config, rounds=1)["state"]
+    state["seen_fine"].extend(seen)
+    state["first_seen_step"].update({f"F:{n}": 0 for n in seen})
+    final, results, (trace,) = execute(data, config, state,
+                                      [call("search_neighbors", search("F:0", 5))])
+    assert refs(results[0]["by_source"][0]) == [f"F:{n}" for n in range(1, 6)]
+    assert [r["ref"] for r in results[0]["new_evidence"]] == [f"F:{n}" for n in range(1, 6) if n not in seen]
+    assert trace["candidate_count"] == 8 and trace["selected_count"] == trace["returned_count"] == 5
+    assert trace["seen_count"] == len(seen) and trace["new_count"] == 5 - len(seen)
+    assert all(n not in final["seen_fine"] for n in (6, 7, 8))
+    for k in (1, 5, 10):
+        _, again, (duplicate,) = execute(data, config, final,
+                                        [call("search_neighbors", search("f:0", k))])
+        assert again[0]["by_source"][0]["status"] == "duplicate_source_query"
+        assert not again[0]["new_evidence"] and duplicate["execution_attempts"] == 0
+
+
+def test_equal_weight_two_candidate_reversal_uses_semantic_tiebreaker(monkeypatch):
+    options = settings({})
+    cache = ranking.PPRCache({"fine_adj": [[], []]})
+    monkeypatch.setattr(cache, "get", lambda *_: (np.array([0.1, 0.9]), {"iterations": 1, "residual_l1": 0}))
+    retrieval = ranking.Retrieval({}, options, cache)
+    order, scores = retrieval.rank(0, "fine", "source", [1, 0], [0.9, 0.1].__getitem__, {})
+    assert order == [0, 1]
+    assert [score["fusion_score"] for score in scores.values()] == [0.5, 0.5]
+
+
+@pytest.mark.parametrize("mode", ["fine_only", "coarse_only", "multi"])
+def test_modes_have_identical_schema_and_initial_evidence(v45, mode):
+    data, config = v45
+    semantic = {**config, "AGENT_RETRIEVAL_MODE": "semantic"}
+    assert main.tool_schemas(CLASSES, semantic, mode=mode) == main.tool_schemas(CLASSES, config, mode=mode)
+    assert sample(data, config, mode)["state"] == sample(data, semantic, mode)["state"]

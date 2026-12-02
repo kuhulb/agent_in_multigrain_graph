@@ -46,7 +46,7 @@ def source_result(source, status, *, message=None, total=None, has_more=False, i
     }
 
 
-def query(data, state, start, call, args, c, step, used, retrieval, trace, limit=None):
+def query(data, state, start, call, args, c, step, retrieval, trace, limit=None):
     expand = call["name"] == "expand_community"
     field = "community" if expand else "center"
     src = args.get(field) if isinstance(args, dict) else None
@@ -70,20 +70,18 @@ def query(data, state, start, call, args, c, step, used, retrieval, trace, limit
     if src not in start["first_seen_step"]:
         raise CallError("invalid_center", f"Node {src} has not been seen.")
     _, node = parse_ref(src, data)
-    key = (call["name"], src)
-    if key in used:
-        raise CallError("duplicate", f"Duplicate query for {src}.")
-    used.add(key)
-
-    rows = data["members"][node] if expand else data[level + "_adj"][node]
     progress, progress_key = source_progress(state, level, node, expand)
-    candidates = source_nodes(data, state, level, node, expand)
     result_level = "fine" if expand else level
-    trace.update(granularity=result_level, candidate_count=len(candidates))
-    if not candidates and progress_key in progress:
-        return source_result(src, "exhausted", total=len(rows)), [], []
+    trace["granularity"] = result_level
+    if progress_key in progress:
+        raise CallError("duplicate_source_query", f"{src} was already queried with this tool. Choose another source or predict.")
     if not remaining(state, c)["graph_tool_calls"]:
         raise CallError("budget_exhausted", "Search budget exhausted.")
+    rows = data["members"][node] if expand else data[level + "_adj"][node]
+    candidates = source_nodes(data, level, node, expand)
+    trace["candidate_count"] = len(candidates)
+    trace["graph_manifest_sha256"] = data.get("manifest_hash")
+    trace["execution_attempts"] += 1
 
     visible = state["seen_fine" if result_level == "fine" else "seen_coarse"]
     seen = set(visible)
@@ -95,12 +93,19 @@ def query(data, state, start, call, args, c, step, used, retrieval, trace, limit
         trace["candidates"] = [
             {"ref": ref(result_level, n), **scores[n]} for n in ranked
         ]
-    selected = ranked[:k if limit is None else min(k, limit)]
-    status = "partial" if len(selected) < min(k, len(candidates)) else "ok"
+    top_k = ranked[:k]
+    selected = top_k if limit is None else top_k[:limit]
+    trace["selected_count"] = len(top_k)
+    trace["truncated_count"] = len(top_k) - len(selected)
+    selected_set = set(selected)
+    trace["selected"] = [
+        {"ref": ref(result_level, n), "delivered": n in selected_set, **scores[n]} for n in top_k
+    ]
+    status = "partial" if len(selected) < len(top_k) else "ok"
     source_key = f"{'expand' if expand else 'search'}:{level}:{node}"
     if candidates and not selected:
         state["blocked"][source_key] = len(state["first_seen_step"])
-        return source_result(src, "context_limited", total=len(rows), has_more=True), [], []
+        return source_result(src, "context_limited", total=len(candidates), has_more=True), [], []
     state["blocked"].pop(source_key, None)
     if not candidates:
         status = "empty"
@@ -127,7 +132,7 @@ def query(data, state, start, call, args, c, step, used, retrieval, trace, limit
         state["first_seen_step"][node_ref] = step
         state["counts"]["retrieved_chars"] += len(entry["text"])
     visible.sort()
-    progress[progress_key] = sorted(set(progress.get(progress_key, [])) | set(selected))
+    progress[progress_key] = sorted(selected)
     counts = state["counts"]
     counts["graph_tool_calls"] += 1
     counts["returned_relations"] += len(selected)
@@ -157,7 +162,6 @@ def query(data, state, start, call, args, c, step, used, retrieval, trace, limit
         {"ref": ref(result_level, n), "already_read": n in seen, **scores[n]} for n in selected
     ]
     trace["new_count"] = len(new)
-    return source_result(
-        src, status, total=len(rows), has_more=bool(source_nodes(data, state, level, node, expand)),
-        items=items, executed=True,
-    ), new, known
+    trace["seen_count"] = len(known)
+    trace["evidence_chars"] = sum(len(entry["text"]) for entry in new)
+    return source_result(src, status, total=len(candidates), items=items, executed=True), new, known

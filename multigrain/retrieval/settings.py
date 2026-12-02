@@ -19,8 +19,8 @@ class PPRSettings:
 
 @dataclass(frozen=True)
 class RetrievalSettings:
-    mode: str = "target_ppr"
-    semantic_weight: float = 0.7
+    mode: str = "semantic_ppr"
+    semantic_weight: float = 0.5
     normalization: str = "rank"
     expose_structural_scores_to_agent: bool = False
     debug_candidates: bool = False
@@ -30,7 +30,7 @@ class RetrievalSettings:
     def from_config(cls, config):
         env = {**cls().env(), **config}
         mode = env["AGENT_RETRIEVAL_MODE"]
-        if mode not in ("legacy", "target_semantic", "target_ppr"):
+        if mode not in ("semantic", "semantic_ppr"):
             raise ConfigFailure("Invalid AGENT_RETRIEVAL_MODE")
         if env["AGENT_RETRIEVAL_NORMALIZATION"] != "rank":
             raise ConfigFailure("AGENT_RETRIEVAL_NORMALIZATION must be rank")
@@ -52,8 +52,8 @@ class RetrievalSettings:
             raise ConfigFailure("AGENT_RETRIEVAL_PPR_RESTART_PROBABILITY must be in (0, 1]")
         if not 0 < ppr.tolerance < 1:
             raise ConfigFailure("AGENT_RETRIEVAL_PPR_TOLERANCE must be in (0, 1)")
-        if expose and mode != "target_ppr":
-            raise ConfigFailure("Exposing structural scores requires target_ppr")
+        if expose and mode != "semantic_ppr":
+            raise ConfigFailure("Exposing structural scores requires semantic_ppr")
         return cls(mode, weight, expose_structural_scores_to_agent=expose,
                    debug_candidates=debug, ppr=ppr)
 

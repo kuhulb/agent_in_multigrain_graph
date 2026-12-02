@@ -120,7 +120,9 @@ def handle_round(store, key, task, data, c, classes, schemas, counter, *, retrie
         for trace in diagnostics.values():
             if trace["status"] in ("ok", "partial", "empty"):
                 trace["status"] = "rolled_back"
-            trace.update(returned=[], returned_count=0, new_count=0)
+            trace.update(returned=[], returned_count=0, new_count=0, seen_count=0, evidence_chars=0)
+            for candidate in trace.get("selected", []):
+                candidate["delivered"] = False
         task.update(status="data_failure", failure_code=error.code, prediction=None,
                     state=start, active=None)
         task["elapsed_seconds"] = task.get("elapsed_seconds", 0) + time.monotonic() - started

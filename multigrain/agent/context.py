@@ -16,11 +16,9 @@ from multigrain.agent.protocol import (
 )
 from multigrain.agent.state import (
     evidence,
-    parse_ref,
     ref,
     remaining,
     request_tools,
-    source_nodes,
     state_view,
 )
 from multigrain.agent.tools import query, result_shell, source_result, target_similarity
@@ -72,6 +70,7 @@ def make_sample_state(data, target, mode, classes, c, counter=None, *, repeat=0,
             "returned_relations": 0,
             "seen_relations": 0,
             "duplicate_queries": 0,
+            "duplicate_source_queries": 0,
             "granularity_switches": 0,
             "target_chars": len(data["fine_texts"][target]),
         },
@@ -165,14 +164,12 @@ def render_tool_result(result):
                 content = f"{header}\nPPR rank (0–1): {item['structural_score']:.3f}{newline}{body}"
             sections.append(content)
         status = row["status"]
-        if status in ("exhausted", "empty"):
-            sections.append(f"No remaining {plural}.")
+        if status == "empty":
+            sections.append(f"No {plural}.")
         if status == "partial":
             sections.append("Partial results due to context capacity.")
         elif status == "context_limited":
             sections.append("Insufficient context capacity.")
-        if status not in ("exhausted", "empty"):
-            sections.append(f"Remaining {plural}: {row['remaining']}")
         blocks.extend(sections)
     blocks.append(f"Remaining budget: {result['budget']}")
     return "\n\n".join(blocks)
@@ -214,7 +211,6 @@ def pack_tool_batch(data, start, assistant, calls, c, counter, schemas, *, repea
     while True:
         state = copy.deepcopy(start)
         results = []
-        used = set()
         position = 0
         delivered = []
         for call_index, (call, (queries, error)) in enumerate(zip(calls, parsed)):
@@ -233,15 +229,16 @@ def pack_tool_batch(data, start, assistant, calls, c, counter, schemas, *, repea
                     ),
                     "operation": call["name"], "call_index": call_index, "item_index": item_index,
                     "requested_k": args.get("k") if type(args.get("k")) is int else None,
+                    "execution_attempts": 0,
                 })
-                trace.update(returned=[], returned_count=0, new_count=0)
+                trace.update(returned=[], returned_count=0, new_count=0, seen_count=0, evidence_chars=0)
                 try:
                     if "_pair_error" in args:
                         raise CallError("invalid_args", "Invalid search pair. Expected [node ID, k].")
                     if position > per_round:
                         raise CallError("round_limit", "Round query limit reached.")
                     row, new, known = query(
-                        data, state, start, call, args, c, step, used, retrieval, trace, caps.get(key),
+                        data, state, start, call, args, c, step, retrieval, trace, caps.get(key),
                     )
                 except RetrievalError as error:
                     trace.update(status="retrieval_error", error_code=error.code, error=str(error))
@@ -263,24 +260,23 @@ def pack_tool_batch(data, start, assistant, calls, c, counter, schemas, *, repea
                     result["spent"]["center_queries"] += call["name"] == "search_neighbors"
                     result["spent"]["evidence_chars"] += sum(len(e["text"]) for e in new)
                 counts = state["counts"]
-                if row["status"] in ("invalid_center", "invalid_args", "mode_forbidden", "duplicate"):
+                if row["status"] in ("invalid_center", "invalid_args", "mode_forbidden"):
                     counts["invalid_queries"] += 1
-                    counts["duplicate_queries"] += row["status"] == "duplicate"
+                elif row["status"] == "duplicate_source_query":
+                    counts["duplicate_queries"] += 1
+                    counts["duplicate_source_queries"] += 1
                 elif row["status"] in ("budget_exhausted", "round_limit", "context_limited"):
                     counts["skipped_queries"] += 1
-                elif row["status"] in ("exhausted", "empty"):
+                elif row["status"] == "empty":
                     counts["empty_queries"] += 1
-            result["ok"] = any(r["executed"] or r["status"] == "exhausted" for r in result["by_source"])
+            result["ok"] = any(r["executed"] for r in result["by_source"])
             results.append(result)
         budget = remaining(state, c)["graph_tool_calls"]
-        for call, result in zip(calls, results):
-            expand = call["name"] == "expand_community"
+        for result in results:
             result["budget"] = budget
             for row in result["by_source"]:
                 if row["total_count"] is not None:
-                    level, node = parse_ref(row["source"], data)
-                    row["remaining"] = len(source_nodes(data, state, level, node, expand))
-                    row["has_more"] = bool(row["remaining"])
+                    row["remaining"] = row["total_count"] if row["status"] == "context_limited" else 0
 
         new_refs = sorted(state["first_seen_step"].keys() - start["first_seen_step"].keys())
         results[-1]["state_delta"] = state_view(data, state, c, new_refs)

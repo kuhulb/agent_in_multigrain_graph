@@ -47,6 +47,7 @@ def system_prompt(classes, mode):
     return (
         "Your task is to classify the target node into one of the candidate classes.\n\n"
         f"{MODE_STRATEGIES[mode]}\n\n"
+        "Query each source only once per operation. Choose k to include both new and already seen nodes.\n\n"
         "Provide a brief reason in English for each action.\n\n"
         f"Candidate classes:\n{labels}"
     )
