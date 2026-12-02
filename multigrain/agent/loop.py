@@ -30,6 +30,7 @@ from multigrain.infra.config import integer
 from multigrain.infra.errors import ConfigFailure, ContextFailure, RetryLater
 from multigrain.infra.files import ordered_json
 from multigrain.infra.llm import request_model
+from multigrain.infra.timing import timed
 from multigrain.retrieval.ppr import RetrievalError
 from multigrain.retrieval.ranking import Retrieval
 from multigrain.retrieval.settings import RetrievalSettings
@@ -49,6 +50,7 @@ def invalid_signature(calls, results):
     return ordered_json(errors) if errors else None
 
 
+@timed("context_protocol_seconds")
 def handle_round(store, key, task, data, c, classes, schemas, counter, *, retrieval=None):
     started = time.monotonic()
     if task.get("active") is None:

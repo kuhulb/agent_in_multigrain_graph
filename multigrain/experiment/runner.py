@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing, nullcontext
 from dataclasses import asdict
 from pathlib import Path
 import json
@@ -55,6 +55,9 @@ from multigrain.infra.errors import ConfigFailure
 from multigrain.infra.files import digest, ordered_json, read_json, redact, write_json
 from multigrain.infra.llm import api_runtime, request_model
 from multigrain.infra.storage import Store
+from multigrain.infra.timing import (
+    NANOSECONDS, SCHEMA_VERSION, Interval, activate, phase, run_session, sample_session,
+)
 from multigrain.retrieval.cache import PPRCache
 from multigrain.retrieval.ranking import Retrieval
 from multigrain.retrieval.settings import RetrievalSettings
@@ -160,7 +163,7 @@ def verify_tool_capability(store, c, classes, schemas, counter):
     store.set_meta("capability_verified", capability_hash)
 
 
-def run_tasks(store, plan, data, c, classes, schemas, counter):
+def run_tasks(store, plan, data, c, classes, schemas, counter, *, session=None):
     workers = worker_count(c, "AGENT")
     retry_limit = integer(c, "MAX_RECOVERY_CYCLES_PER_LAUNCH", 3, 1)
     eligible = {"pending", "running", "retry_pending", "config_failure"}
@@ -173,14 +176,23 @@ def run_tasks(store, plan, data, c, classes, schemas, counter):
         if statuses[key] == "retry_pending":
             queue[key] = store.task(key).get("next_retry_at", 0)
 
-    def work(key):
-        connection = Store(store.path, initialize=False)
+    def work(item):
+        key, enqueued = item
+        interval = Interval() if session else None
+        with activate(interval), phase("storage_seconds"):
+            connection = Store(store.path, initialize=False)
         with closing(connection.db):
-            mode = connection.task(key)["mode"]
-            retrieval = Retrieval(data, retrieval_settings, ppr_cache)
-            return key, *run_sample_turns(
-                connection, key, data, c, classes, schemas[mode], counter, retrieval=retrieval,
-            )
+            sample = sample_session(
+                connection, key, interval=interval, session=session, queue_ns=enqueued,
+            ) if session else nullcontext({})
+            with sample as timing:
+                mode = connection.task(key)["mode"]
+                retrieval = Retrieval(data, retrieval_settings, ppr_cache)
+                result = run_sample_turns(
+                    connection, key, data, c, classes, schemas[mode], counter, retrieval=retrieval,
+                )
+                timing["status"] = result[0]
+            return key, *result
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
         while queue:
@@ -189,6 +201,7 @@ def run_tasks(store, plan, data, c, classes, schemas, counter):
             if not ready:
                 time.sleep(max(0, min(5, min(queue.values()) - now)))
                 continue
+            enqueued = time.perf_counter_ns()
             for key in ready:
                 del queue[key]
             stop_dispatch = False
@@ -197,7 +210,7 @@ def run_tasks(store, plan, data, c, classes, schemas, counter):
                 for key in ready:
                     if stop_dispatch:
                         break
-                    yield key
+                    yield key, enqueued
 
             for key, status, retry_at in bounded_jobs(executor, pending(), work, workers):
                 print("TASK", key, status, flush=True)
@@ -298,6 +311,7 @@ def agent_modes(c):
 
 
 def run(c, *, capability_only=False):
+    run_interval = Interval()
     retrieval = RetrievalSettings.from_config(c)
     c = {**c, **retrieval.env(), "AGENT_ENABLE_THINKING": "false"}
     modes = agent_modes(c)
@@ -318,11 +332,19 @@ def run(c, *, capability_only=False):
             existing = db.execute("SELECT value FROM meta WHERE key='config'").fetchone()
             if existing is not None and json.loads(existing[0]) != fingerprint:
                 raise ConfigFailure("Experiment identity changed. Choose a new experiment ID.")
-    with process_lock(folder):
+    with process_lock(folder), ExitStack() as cleanup:
         store = Store(folder / "experiment.sqlite")
+        cleanup.callback(store.db.close)
         store.pin("config", fingerprint)
         store.pin("agent_protocol", AGENT_ALGORITHM)
         store.pin("cache_isolation", isolation)
+        store.pin("timing_schema_version", SCHEMA_VERSION)
+        store.enable_timing()
+        cleanup.callback(store.export_timing, folder / "exports")
+        session = cleanup.enter_context(run_session(
+            store, interval=run_interval, modes=modes, workers=worker_count(c, "AGENT"),
+            capability_only=capability_only,
+        ))
         namespace = store.meta("run_namespace") or uuid.uuid4().hex
         store.pin("run_namespace", namespace)
         c["_cache_namespaces"] = {mode: f"v40_{namespace}_{mode}" for mode in modes}
@@ -391,6 +413,9 @@ def run(c, *, capability_only=False):
                 "retrieval": asdict(retrieval),
                 "normalization_version": NORMALIZATION_VERSION,
                 "query_protocol_version": QUERY_PROTOCOL_VERSION,
+                "timing_schema_version": SCHEMA_VERSION,
+                "ppr_cache_scope": "one run dispatch; shared across modes; cold at each start",
+                "python_version": __import__("platform").python_version(),
                 "renderer_version": "v4.0",
                 "dynamic_disclosure_version": "v4.0",
                 "tool_choice": AGENT_TOOL_CHOICE,
@@ -429,13 +454,14 @@ def run(c, *, capability_only=False):
             manifest["deployment"] = store.meta("AGENT_deployment")
             manifest["prompt_schema_sha256"] = store.meta("prompt_schema")
             write_json(folder / "manifest.json", manifest)
+            session["initialization_seconds"] = (run_interval.clock() - run_interval.started_ns) / NANOSECONDS
             if capability_only:
                 store.export(folder / "exports")
                 print("CAPABILITY_FINISHED", folder, flush=True)
                 return 0
             dispatch_started = time.monotonic()
             try:
-                run_tasks(store, plan, data, runtime, classes, schemas, counter)
+                run_tasks(store, plan, data, runtime, classes, schemas, counter, session=session["session_id"])
             finally:
                 elapsed = store.meta("inference_wall_seconds", 0) + time.monotonic() - dispatch_started
                 store.set_meta("inference_wall_seconds", elapsed)
@@ -447,6 +473,7 @@ def run(c, *, capability_only=False):
             for status in store.task_statuses().values()
         )
         print("INFERENCE_FINISHED", folder, "incomplete=", incomplete, flush=True)
+        session["status"] = "partial" if incomplete else "finished"
         return 2 if incomplete else 0
 
 

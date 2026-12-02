@@ -14,6 +14,7 @@ from multigrain.infra.concurrency import worker_count
 from multigrain.infra.config import boolean, integer
 from multigrain.infra.errors import ConfigFailure, ContextFailure, RetryLater
 from multigrain.infra.files import dumps, ordered_json, redact
+from multigrain.infra.timing import measured_request, phase
 from multigrain.infra.usage import normalize_usage
 
 
@@ -204,7 +205,8 @@ def request_model(store, c, prefix, owner, step, generation, payload):
     ).fetchone()[0]
     for attempt in range(integer(c, prefix + "_MAX_HTTP_ATTEMPTS", 5, 1)):
         if limiter is not None:
-            limiter.acquire(reserve)
+            with phase("api_rate_limit_wait_seconds"):
+                limiter.acquire(reserve)
         aid = uuid.uuid4().hex
         with store.tx() as db:
             fields = (aid, owner, step, generation, "prepared", serialized)
@@ -228,8 +230,8 @@ def request_model(store, c, prefix, owner, step, generation, payload):
             client = c.get("_http_client")
             post = client.post if client is not None else httpx.post
             extra = {} if client is not None else {"trust_env": not remote}
-            response = post(
-                url,
+            response = measured_request(
+                store, owner, aid, step, generation, previous_attempts + attempt, post, url,
                 json=payload,
                 headers=headers,
                 timeout=integer(c, prefix + "_REQUEST_TIMEOUT_SECONDS", 120, 1),
@@ -339,7 +341,8 @@ def request_model(store, c, prefix, owner, step, generation, payload):
             if isinstance(e, ConfigFailure):
                 raise
             if attempt + 1 < integer(c, prefix + "_MAX_HTTP_ATTEMPTS", 5, 1):
-                time.sleep(max(0, wait))
+                with phase("api_retry_wait_seconds"):
+                    time.sleep(max(0, wait))
     raise RetryLater(f"{owner}: request cycle exhausted")
 
 

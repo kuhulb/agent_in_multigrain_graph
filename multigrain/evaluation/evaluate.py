@@ -10,6 +10,7 @@ import io
 import json
 import sqlite3
 
+from multigrain.evaluation.costs import read_search_traces, read_timing, result_tables, sample_cost, TERMINAL
 from multigrain.evaluation.metrics import metrics, token_summary
 from multigrain.infra.files import atomic_bytes, digest, read_json, write_json, write_jsonl
 from multigrain.infra.storage import result_for_task
@@ -31,7 +32,7 @@ STATUSES = {
 METHOD_TERMINAL = {"submitted", "protocol_failure"}
 
 
-EVAL_VERSION = 7
+EVAL_VERSION = 8
 
 
 def evaluate_rows(results, label_data, options):
@@ -370,9 +371,16 @@ def evaluate(folder, options):
                     ):
                         raise ValueError(f"Task key/status mismatch for {key}")
                     records.append(result_for_task(db, key, task, include_trace=False))
+        sessions, intervals = read_timing(db)
+        search_traces = read_search_traces(db, {row["task_key"] for row in records})
     chosen = {"planned_targets": targets, "modes": modes, "repeat_ids": repeats,
               "algorithm": manifest.get("algorithm")}
     result = evaluate_rows(records, labels, chosen)
+    result["timing_schema_version"] = manifest.get("timing_schema_version")
+    result["tables"] = result_tables(result["normalized_rows"], labels, modes, sessions, intervals, search_traces)
+    if result["timing_schema_version"] is not None:
+        for row in result["normalized_rows"]:
+            row["timing"] = sample_cost(intervals.get(row.get("task_key"), ()), row["status"] in TERMINAL)
     selection = digest(chosen)[:16]
     snapshot = digest(
         {
@@ -388,6 +396,7 @@ def evaluate(folder, options):
     csv_output(output / "summary.csv", result["summary_rows"])
     csv_output(output / "paired_summary.csv", result["paired_rows"])
     write_json(output / "capability_usage.json", capability_usage)
+    write_json(output / "cost_tables.json", result["tables"])
     write_json(
         output / "eval_config.json",
         dict(
@@ -397,6 +406,7 @@ def evaluate(folder, options):
             evaluation_input_sha256=labels_hash,
             evaluation_version=EVAL_VERSION,
             inference_wall_seconds=manifest.get("inference_wall_seconds"),
+            timing_schema_version=result["timing_schema_version"],
             cache_isolation=manifest.get("cache_isolation"),
         ),
     )

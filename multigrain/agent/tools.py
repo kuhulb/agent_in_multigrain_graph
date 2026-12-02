@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from time import perf_counter
 
 from multigrain.agent.protocol import CallError
 from multigrain.agent.state import (
@@ -14,6 +15,7 @@ from multigrain.agent.state import (
     source_progress,
 )
 from multigrain.infra.config import integer
+from multigrain.infra.timing import timed
 
 
 def target_similarity(data, state, level, node):
@@ -46,6 +48,7 @@ def source_result(source, status, *, message=None, total=None, has_more=False, i
     }
 
 
+@timed("tool_execution_seconds")
 def query(data, state, start, call, args, c, step, retrieval, trace, limit=None):
     expand = call["name"] == "expand_community"
     field = "community" if expand else "center"
@@ -77,11 +80,13 @@ def query(data, state, start, call, args, c, step, retrieval, trace, limit=None)
         raise CallError("duplicate_source_query", f"{src} was already queried with this tool. Choose another source or predict.")
     if not remaining(state, c)["graph_tool_calls"]:
         raise CallError("budget_exhausted", "Search budget exhausted.")
+    candidate_started = perf_counter()
     rows = data["members"][node] if expand else data[level + "_adj"][node]
     candidates = source_nodes(data, level, node, expand)
     trace["candidate_count"] = len(candidates)
     trace["graph_manifest_sha256"] = data.get("manifest_hash")
     trace["execution_attempts"] += 1
+    trace["candidate_seconds"] = trace.get("candidate_seconds", 0.0) + (perf_counter() - candidate_started)
 
     visible = state["seen_fine" if result_level == "fine" else "seen_coarse"]
     seen = set(visible)
@@ -110,6 +115,7 @@ def query(data, state, start, call, args, c, step, retrieval, trace, limit=None)
     if not candidates:
         status = "empty"
 
+    pack_started = perf_counter()
     new, known, items = [], [], []
     for n in selected:
         node_ref = ref(result_level, n)
@@ -164,4 +170,5 @@ def query(data, state, start, call, args, c, step, retrieval, trace, limit=None)
     trace["new_count"] = len(new)
     trace["seen_count"] = len(known)
     trace["evidence_chars"] = sum(len(entry["text"]) for entry in new)
+    trace["evidence_packing_seconds"] = trace.get("evidence_packing_seconds", 0.0) + (perf_counter() - pack_started)
     return source_result(src, status, total=len(candidates), items=items, executed=True), new, known

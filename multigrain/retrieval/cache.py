@@ -46,14 +46,15 @@ class PPRCache:
                 self.inflight[key] = Future()
 
         if pending is not None:
+            waiting_since = perf_counter()
             try:
                 vector, iterations, residual = pending.result()
             except RetrievalError as error:
                 info = {**error.ppr, "cache_status": "wait",
-                        "lookup_seconds": perf_counter() - started,
+                        "lookup_seconds": waiting_since - started, "shared_wait_seconds": perf_counter() - waiting_since,
                         "preprocess_seconds": None, "compute_seconds": None}
                 raise RetrievalError(error.code, str(error), info) from error
-            return vector, self._info("wait", started, iterations, residual)
+            return vector, self._info("wait", started, iterations, residual, waiting_since=waiting_since)
 
         preprocess = compute_started = None
         try:
@@ -86,9 +87,12 @@ class PPRCache:
                                   preprocess=preprocess, compute=compute)
 
     @staticmethod
-    def _info(status, started, iterations, residual, *, preprocess=None, compute=None):
+    def _info(status, started, iterations, residual, *, preprocess=None, compute=None, waiting_since=None):
+        now = perf_counter()
+        lookup = (waiting_since or now) - started - (preprocess or 0) - (compute or 0)
         return {
-            "cache_status": status, "lookup_seconds": perf_counter() - started,
+            "cache_status": status, "lookup_seconds": max(0, lookup),
+            "shared_wait_seconds": now - waiting_since if waiting_since is not None else None,
             "preprocess_seconds": preprocess, "compute_seconds": compute,
             "iterations": iterations, "residual_l1": residual, "converged": True,
         }

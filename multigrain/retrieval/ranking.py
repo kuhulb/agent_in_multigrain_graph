@@ -41,6 +41,7 @@ class Retrieval:
         if not all(np.isfinite(s) for s in semantic.values()):
             raise RetrievalError("INVALID_EMBEDDING", "Nonfinite semantic similarity")
         semantic_seconds = perf_counter() - started
+        trace["semantic_seconds"] = semantic_seconds
         trace["ranking_seconds"] = semantic_seconds
         if candidates and self.settings.mode == "semantic_ppr":
             restart = target
@@ -76,10 +77,12 @@ class Retrieval:
             ranked = sorted(candidates, key=lambda n: (
                 -scores[n]["fusion_score"], -semantic[n], -scores[n]["structural_raw"], n,
             ))
-            trace["ranking_seconds"] = semantic_seconds + (perf_counter() - started_sort)
+            trace["normalization_sort_seconds"] = perf_counter() - started_sort
+            trace["ranking_seconds"] = semantic_seconds + trace["normalization_sort_seconds"]
         else:
             ranked = sorted(candidates, key=lambda n: (-semantic[n], n))
             scores = {node: {"semantic_raw": score} for node, score in semantic.items()}
             trace["ranking_seconds"] = perf_counter() - started
+            trace["normalization_sort_seconds"] = trace["ranking_seconds"] - semantic_seconds
         self.rankings[key] = ranked, scores
         return ranked, scores

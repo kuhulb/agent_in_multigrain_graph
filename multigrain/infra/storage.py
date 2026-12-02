@@ -10,6 +10,7 @@ import time
 import uuid
 
 from multigrain.infra.files import dumps, ordered_json, reason_issue, redact, write_jsonl
+from multigrain.infra.timing import phase, timed
 from multigrain.infra.usage import TOKEN_FIELDS, usage_for
 
 
@@ -42,13 +43,14 @@ class Store:
 
     @contextlib.contextmanager
     def tx(self):
-        with self.db:
+        with phase("storage_seconds"), self.db:
             # Acquire the write lock before checking state, avoiding WAL read-to-write races.
             self.db.execute("BEGIN IMMEDIATE")
             yield self.db
             n = int(self.meta("commit_seq", 0)) + 1
             self.db.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", ("commit_seq", dumps(n)))
 
+    @timed("storage_seconds")
     def meta(self, key, default=None):
         row = self.db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         return json.loads(row[0]) if row else default
@@ -64,6 +66,7 @@ class Store:
         if old is None:
             self.set_meta(key, value)
 
+    @timed("storage_seconds")
     def task(self, key):
         row = self.db.execute("SELECT data FROM tasks WHERE key=?", (key,)).fetchone()
         return json.loads(row[0]) if row else None
@@ -75,9 +78,11 @@ class Store:
                 "INSERT OR REPLACE INTO tasks VALUES(?,?,?)", (key, value["status"], serialize(value))
             )
 
+    @timed("storage_seconds")
     def task_statuses(self):
         return dict(self.db.execute("SELECT key,status FROM tasks ORDER BY rowid"))
 
+    @timed("storage_seconds")
     def artifact(self, key):
         r = self.db.execute("SELECT data FROM artifacts WHERE key=?", (key,)).fetchone()
         return json.loads(r[0]) if r else None
@@ -85,6 +90,31 @@ class Store:
     def save_artifact(self, key, value):
         with self.tx() as db:
             db.execute("INSERT OR REPLACE INTO artifacts VALUES(?,?)", (key, dumps(value)))
+
+    def enable_timing(self):
+        with self.tx() as db:
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS timing(
+                    kind TEXT NOT NULL, id TEXT NOT NULL, owner TEXT, data TEXT NOT NULL,
+                    PRIMARY KEY(kind,id))"""
+            )
+            db.execute("CREATE INDEX IF NOT EXISTS timing_owner ON timing(kind, owner)")
+
+    def save_timing(self, kind, record_id, owner, record):
+        with self.tx() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO timing(kind,id,owner,data) VALUES(?,?,?,?)",
+                (kind, record_id, owner, dumps(record)),
+            )
+
+    def export_timing(self, folder):
+        records = self.db.execute(
+            "SELECT kind,id,owner,data FROM timing ORDER BY rowid"
+        )
+        write_jsonl(Path(folder) / "timing.jsonl", (
+            {"kind": row["kind"], "id": row["id"], "owner": row["owner"], **json.loads(row["data"])}
+            for row in records
+        ))
 
     def failure(self, **data):
         key = uuid.uuid4().hex
