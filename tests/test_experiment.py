@@ -239,7 +239,10 @@ def test_fine_only_has_no_community_signal(data, config):
     final, results = pack(data, config, [call("search_neighbors", search("C:999"))], state)
     assert results[0]["by_source"][0]["status"] == "mode_forbidden"
     assert final["seen_coarse"] == [] and final["counts"]["graph_tool_calls"] == 0
-    assert final["messages"][-1]["content"] == "Invalid query center.\n\nRemaining budget: 6"
+    assert final["messages"][-1]["content"] == (
+        "Cannot search C:999 in this mode. Only fine-grained nodes (F:) can be searched.\n\n"
+        "Remaining source queries: 6"
+    )
 
 
 @pytest.mark.parametrize("name,args,expected", [
@@ -250,7 +253,7 @@ def test_fine_only_has_no_community_signal(data, config):
 def test_multi_allows_each_graph_action_on_first_round(data, config, name, args, expected):
     state = agent_context.make_sample_state(data, 0, "multi", CLASSES, config)
     assert agent_state.allowed(data, state, config)[0] == ["search_neighbors", "expand_community", "predict"]
-    assert "Similarity: 1.000" in state["messages"][1]["content"]
+    assert "Similarity to target: 1.000" in state["messages"][1]["content"]
     state["counts"]["model_rounds"] = 1
     final, results = pack(data, config, [call(name, args)], state)
     assert refs(results[0]["by_source"][0]) == [expected]
@@ -301,7 +304,46 @@ def test_mixed_native_calls_keep_membership_and_duplicate_relation(data, config)
     first, second = [m["content"] for m in final["messages"][-2:]]
     assert "F:0 (seen)" in first and "F:1 (seen)" in second
     assert first.count(data["fine_texts"][1]) == 1 and data["fine_texts"][1] not in second
-    assert all(x.endswith("Remaining budget: 3") for x in (first, second))
+    assert all(x.endswith("Remaining source queries: 3") for x in (first, second))
+
+
+@pytest.mark.parametrize("invalid_first", [False, True])
+def test_mixed_community_node_types_report_sources_independently(data, config, invalid_first):
+    search_pairs = [["C:0", 2], ["F:125", 1]]
+    if invalid_first:
+        search_pairs.reverse()
+    request = call("expand_community", {"search": search_pairs, "reason": "Inspect members."})
+
+    final, results = pack(data, config, [request])
+
+    result, = results
+    assert [row["source"] for row in result["by_source"]] == [pair[0] for pair in search_pairs]
+    rows = {row["source"]: row for row in result["by_source"]}
+    message = "Cannot expand F:125. Only coarse-grained nodes (C:) can be expanded."
+    assert rows["C:0"]["status"] == "ok" and rows["C:0"]["executed"]
+    assert refs(rows["C:0"]) == ["F:0", "F:1"]
+    assert rows["F:125"]["status"] == "invalid_center" and rows["F:125"]["message"] == message
+    assert not rows["F:125"]["executed"] and refs(rows["F:125"]) == []
+    assert [entry["ref"] for entry in result["new_evidence"]] == ["F:1"]
+    assert result["spent"]["graph_tool_calls"] == final["counts"]["graph_tool_calls"] == 1
+    assert final["counts"]["invalid_queries"] == 1 and final["seen_fine"] == [0, 1]
+    assert final["opened_communities"] == [0] and result["budget"] == 5
+    wire = final["messages"][-1]["content"]
+    evidence = "Members of C:0\n\nF:0 (seen)\n\nF:1\nSimilarity to target: 0.900\nDegree: 3\nText:\n  complete fine text 1"
+    sections = [message, evidence] if invalid_first else [evidence, message]
+    assert wire == "\n\n".join([*sections, "Remaining source queries: 5"])
+
+
+def test_coarse_only_cannot_search_its_visible_fine_target(data, config):
+    state = agent_context.make_sample_state(data, 0, "coarse_only", CLASSES, config)
+    final, results = pack(data, config, [call("search_neighbors", search("F:0"))], state)
+    row, = results[0]["by_source"]
+    assert row["status"] == "mode_forbidden" and not row["executed"]
+    assert final["seen_fine"] == [0] and final["counts"]["graph_tool_calls"] == 0
+    assert final["messages"][-1]["content"] == (
+        "Cannot search F:0 in this mode. Only coarse-grained nodes (C:) can be searched.\n\n"
+        "Remaining source queries: 6"
+    )
 
 
 def test_neighbors_keep_shared_edges_and_duplicate_feedback(data, config):
@@ -339,7 +381,7 @@ def test_members_preserve_unrounded_order_ties_and_count_after_mixed_calls(data,
     assert refs(row) == ["F:0", "F:2", "F:3", "F:1"]
     assert row["remaining"] == 0 and not row["has_more"] and row["total_count"] == 5
     assert row["items"][1]["similarity_to_target"] == 0.81248
-    assert final["messages"][-2]["content"].count("Similarity: 0.812") == 3
+    assert final["messages"][-2]["content"].count("Similarity to target: 0.812") == 3
     final["counts"]["model_rounds"] += 1
     _, results = pack(data, config, [
         call("expand_community", {"queries": [{"community": "C:0", "k": 2}]}, id="page2"),
@@ -360,8 +402,8 @@ def test_coarse_ranking_ignores_weight_and_preserves_internal_metadata(data, con
     assert result["by_source"][0]["items"][1]["weight"] == 600
     assert result["new_evidence"][0]["structure"]["summary_source"] == "paper_fallback"
     wire = final["messages"][-1]["content"]
-    assert wire.startswith("Neighbors of C:0\n\nC:1\nSimilarity: 0.900")
-    assert wire.endswith("Remaining budget: 0")
+    assert wire.startswith("Neighbors of C:0\n\nC:1\nSimilarity to target: 0.900")
+    assert wire.endswith("Remaining source queries: 0")
     assert "Members: 2" in wire and not any(x in wire for x in ("weight", "density", "paper_fallback", "|"))
     assert result["state_delta"]["allowed_tools"] == ["predict"]
 
@@ -503,19 +545,26 @@ def test_initial_api_payload_keeps_evidence_and_allows_direct_prediction(
             "coarse-grained graph for additional evidence.\n\n"
             "Reassess the available evidence after each search. If further coarse-grained searches are "
             "unlikely to provide useful evidence, explore the fine-grained graph.\n\n"
+            "Search fine-grained neighbors to explore local information along the original graph structure. "
+            "Expand relevant communities to obtain detailed member-level evidence, including evidence from "
+            "more distant regions of the graph.\n\n"
             "Predict as soon as the evidence is sufficient."
         ),
     }
     assert system == (
         "Your task is to classify the target node into one of the candidate classes.\n\n"
-        f"{strategies[mode]}\n\nQuery each source only once per operation. Choose k to include both new and already seen nodes.\n\nProvide a brief reason in English for each action.\n\n"
+        f"{strategies[mode]}\n\n"
+        "Each [node ID, k] pair represents one source query. "
+        "Either search for additional evidence or submit a prediction in each round, not both. "
+        "Query each source only once per operation. Already seen nodes count toward k.\n\n"
+        "Provide a brief reason in English for each action.\n\n"
         "Candidate classes:\na: A\nb: B"
     )
     target_and_rest = user.split("\n\n", 1)[0]
     assert ("\nDegree: " in target_and_rest) == (mode != "coarse_only")
     assert "Text:\n  Product name\n  Description: original\n  Degree: literal text" in target_and_rest
     assert ("Target community C:0" in user) == (mode != "fine_only")
-    assert user.endswith("Remaining budget: 6")
+    assert user.endswith("Remaining source queries: 6")
     for tool in tools:
         params = tool["function"]["parameters"]
         assert list(params["properties"])[-1] == params["required"][-1] == "reason"
@@ -564,7 +613,7 @@ def test_plain_text_renderer_indents_arbitrary_body_and_keeps_source_order(data,
     assert wire.startswith("Neighbors of C:0\n\nC:1")
     assert "Neighbors of F:0\n\nF:1" in wire
     assert "\n  Name: Example\n  Description: Full text\n  Remaining budget: 99\n  F:123" in wire
-    assert wire.endswith("\n\nRemaining budget: 4")
+    assert wire.endswith("\n\nRemaining source queries: 4")
     assert results[0]["new_evidence"][1]["text"] == data["fine_texts"][1]
 
 

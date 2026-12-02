@@ -142,6 +142,9 @@ def test_schema_variant_and_field_order_are_global(config, variant, mode):
                 assert outer["description"].endswith("k must be an integer from 1 to 10.")
     if mode != "multi":
         assert "expand_community" not in names(tools)
+    neighbor_search = tools[0]["function"]["parameters"]["properties"]["search"]
+    assert "Choose k according to the evidence needed and node degree." in neighbor_search["description"]
+    assert "starting point" not in neighbor_search["description"]
     text = json.dumps(tools)
     assert not any(f'"{name}"' in text for name in ("queries", "center", "community", "node"))
     if mode == "fine_only":

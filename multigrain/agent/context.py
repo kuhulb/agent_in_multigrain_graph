@@ -95,7 +95,7 @@ def make_sample_state(data, target, mode, classes, c, counter=None, *, repeat=0,
     s["counts"]["initial_evidence_chars"] = len(target_evidence["text"]) + (
         len(community["text"]) if community else 0
     )
-    blocks.append(f"Remaining budget: {remaining(s, c)['graph_tool_calls']}")
+    blocks.append(f"Remaining source queries: {remaining(s, c)['graph_tool_calls']}")
     s["messages"] = [
         {"role": "system", "content": system_prompt(classes, mode)},
         {"role": "user", "content": "\n\n".join(blocks)},
@@ -118,13 +118,13 @@ def make_sample_state(data, target, mode, classes, c, counter=None, *, repeat=0,
 def node_text(header, text, *, degree=None, members=None, similarity=None, initial=True):
     fields = []
     if similarity is not None and not initial:
-        fields.append(f"Similarity: {similarity:.3f}")
+        fields.append(f"Similarity to target: {similarity:.3f}")
     if degree is not None:
         fields.append(f"Degree: {degree}")
     if members is not None:
         fields.append(f"Members: {members}")
     if similarity is not None and initial:
-        fields.append(f"Similarity: {similarity:.3f}")
+        fields.append(f"Similarity to target: {similarity:.3f}")
     body = ["  " + line for line in text.split("\n")]
     return "\n".join([header, *fields, "Text:", *body])
 
@@ -152,7 +152,7 @@ def render_tool_result(result):
             if entry is None:
                 content = f"{node_ref} (seen)"
                 if "semantic_score" in item:
-                    content += f"\nSimilarity: {item['semantic_score']:.3f}"
+                    content += f"\nSimilarity to target: {item['semantic_score']:.3f}"
             else:
                 content = node_text(
                     node_ref, entry["text"], degree=entry["structure"]["degree"],
@@ -171,7 +171,7 @@ def render_tool_result(result):
         elif status == "context_limited":
             sections.append("Insufficient context capacity.")
         blocks.extend(sections)
-    blocks.append(f"Remaining budget: {result['budget']}")
+    blocks.append(f"Remaining source queries: {result['budget']}")
     return "\n\n".join(blocks)
 
 

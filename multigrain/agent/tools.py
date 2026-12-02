@@ -63,13 +63,16 @@ def query(data, state, start, call, args, c, step, retrieval, trace, limit=None)
         raise CallError("invalid_center", "Invalid query center.")
     level = "fine" if src.startswith("F:") else "coarse"
     if expand and level != "coarse":
-        raise CallError("invalid_center", "Invalid query center.")
+        raise CallError("invalid_center", f"Cannot expand {src}. Only coarse-grained nodes (C:) can be expanded.")
     mode = start["mode"]
     if (
         (mode == "fine_only" and (expand or level != "fine"))
         or (mode == "coarse_only" and (expand or level != "coarse"))
     ):
-        raise CallError("mode_forbidden", "Invalid query center.")
+        if expand:
+            raise CallError("mode_forbidden", f"Cannot expand {src} in this mode. Use Multi for community expansion.")
+        allowed = "fine-grained nodes (F:)" if mode == "fine_only" else "coarse-grained nodes (C:)"
+        raise CallError("mode_forbidden", f"Cannot search {src} in this mode. Only {allowed} can be searched.")
     if src not in start["first_seen_step"]:
         raise CallError("invalid_center", f"Node {src} has not been seen.")
     _, node = parse_ref(src, data)

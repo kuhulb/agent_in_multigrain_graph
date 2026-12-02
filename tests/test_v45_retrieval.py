@@ -329,7 +329,7 @@ def test_context_replay_keeps_first_ppr_cost_and_only_logs_delivered_prefix(v45)
     assert row["status"] == "partial" and refs(row) == ["C:1"] and row["remaining"] == 0 and not row["has_more"]
     assert final["neighbor_sent"] == {"coarse:0": [1]}
     assert "PPR rank (0–1): 0.500" in final["messages"][-1]["content"]
-    assert "Similarity: 1.000" in final["messages"][-1]["content"]
+    assert "Similarity to target: 1.000" in final["messages"][-1]["content"]
     assert row["items"][0]["structural_score"] == 0.5
     assert trace["ppr"]["cache_status"] == "miss" and trace["ppr"]["preprocess_seconds"] >= 0
     assert trace["new_count"] == trace["returned_count"] == 1

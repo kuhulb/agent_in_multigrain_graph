@@ -37,6 +37,9 @@ MODE_STRATEGIES = {
         "coarse-grained graph for additional evidence.\n\n"
         "Reassess the available evidence after each search. If further coarse-grained searches are "
         "unlikely to provide useful evidence, explore the fine-grained graph.\n\n"
+        "Search fine-grained neighbors to explore local information along the original graph structure. "
+        "Expand relevant communities to obtain detailed member-level evidence, including evidence from "
+        "more distant regions of the graph.\n\n"
         "Predict as soon as the evidence is sufficient."
     ),
 }
@@ -47,7 +50,9 @@ def system_prompt(classes, mode):
     return (
         "Your task is to classify the target node into one of the candidate classes.\n\n"
         f"{MODE_STRATEGIES[mode]}\n\n"
-        "Query each source only once per operation. Choose k to include both new and already seen nodes.\n\n"
+        "Each [node ID, k] pair represents one source query. "
+        "Either search for additional evidence or submit a prediction in each round, not both. "
+        "Query each source only once per operation. Already seen nodes count toward k.\n\n"
         "Provide a brief reason in English for each action.\n\n"
         f"Candidate classes:\n{labels}"
     )

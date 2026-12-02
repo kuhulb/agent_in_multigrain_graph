@@ -30,10 +30,10 @@ def tool_schemas(classes, c=None, *, mode):
     c = c or {}
     if mode not in MODES:
         raise ValueError(f"Unknown Stage 2 mode: {mode}")
-    subject, references, distance = {
-        "fine_only": ("fine-grained nodes", "fine-grained node IDs (F:)", "within the graph"),
-        "coarse_only": ("coarse-grained nodes", "coarse-grained node IDs (C:)", "within the graph"),
-        "multi": ("nodes", "fine-grained (F:) or coarse-grained (C:) node IDs", "within the same graph"),
+    subject, references = {
+        "fine_only": ("fine-grained nodes", "fine-grained node IDs (F:)"),
+        "coarse_only": ("coarse-grained nodes", "coarse-grained node IDs (C:)"),
+        "multi": ("nodes", "fine-grained (F:) or coarse-grained (C:) node IDs"),
     }[mode]
     variant = c.get("AGENT_SEARCH_SCHEMA_VARIANT", "prefix_items")
     if variant not in ("prefix_items", "simplified"):
@@ -86,8 +86,7 @@ def tool_schemas(classes, c=None, *, mode):
         search_schema(
             f"A list of [node ID, k] pairs. Use {references} seen before this round. "
             "Each pair retrieves up to k neighbors, including previously seen neighbors. Choose k "
-            "according to the evidence needed and node degree. Generally use smaller k farther "
-            f"from the starting point {distance}."
+            "according to the evidence needed and node degree."
         ),
         "Briefly explain what evidence is missing and why these searches may help.",
     )]
