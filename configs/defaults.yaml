@@ -1,0 +1,95 @@
+# 普通研参的默认来源。配置内路径相对项目根，可显式使用绝对路径。
+# 私密连接信息由 API 运行时单独读取，切勿写入本文件。
+dataset:
+  name: cora  # 数据集名称
+  directory: workspace/data/cora  # 论文、引用和标签文件目录
+  graph: workspace/graphs/cora_graph_v1  # 已有 ready 构图产物
+  classes_file: ''  # 留空使用数据集类别表
+  targets_file: ''  # 留空使用数据集标签及划分
+  target_plan: ''  # 固定节点清单，提供时优先于抽样
+build:
+  id: cora_graph_v1  # Stage 1 构图 ID
+  output_root: workspace/graphs  # Stage 1 产物根
+  seed: 234  # 粗化随机种子
+  coarsen_levels: 1  # 现有粗化层数
+  louvain_bytecode: vendor/lv_V5.cpython-310.pyc  # 部署提供的粗化组件
+  louvain_python: .venv-louvain/bin/python  # 原 Python 3.10 粗化环境
+  embedding:
+    path: workspace/models/bge-m3  # 现有 BGE-M3 权重目录
+    revision: ''  # 部署时绑定权重修订号
+    max_input_tokens: 8192  # 嵌入窗口，单位 token
+    overlap_tokens: 128  # 窗口重叠 token
+    batch_size: 16  # 编码批大小
+    chunk_rows: 64  # 每个嵌入文件的目标行数
+    l2_normalize: true  # 沿用 L2 归一化
+experiment:
+  run_id: cora_v45_semantic_ppr  # 新实验使用新 ID
+  modes: [fine_only, coarse_only, multi]  # 列表整体覆盖，保持原三种图空间
+  repeat_ids: [0]  # 独立重复编号
+  mode_order: rotate  # 按固定清单轮换执行顺序
+  seed: 234  # 实验随机种子
+  target_split: val  # train、val 或 test
+  target_limit: 20  # 无固定节点清单时的最大抽样数
+  target_seed: 234  # 目标节点抽样种子
+retrieval:
+  method: semantic_ppr  # semantic 或 semantic_ppr
+  semantic_weight: 0.5  # 0–1，结构权重为 1 减该值
+  normalization: rank  # 按候选池平均秩归一化
+  expose_structural_scores_to_agent: false  # 高级选项，开启属于额外实验因素
+  ppr:
+    restart_probability: 0.15  # 重启概率 0 < rho <= 1
+    use_edge_weights: false  # 粗边是否按连接数加权
+    tolerance: 1.0e-08  # L1 收敛阈值
+    max_iterations: 300  # PPR 最大迭代轮数
+search:
+  schema_variant: prefix_items  # 可选 simplified，使用新实验 ID
+  max_model_rounds: 14  # 包含保留给预测的最终轮
+  max_search_calls_per_round: 4  # 每轮跨工具的逻辑查询上限
+  max_graph_tool_calls: 6  # 单样本实际执行的查询上限
+  min_k: 1  # 每来源 k 下限
+  max_k: 10  # 每来源 k 上限
+  suggested_k: 5  # 保留旧公开字段，当前策略自行决定 k
+  context_window_tokens: 8192  # 上下文窗口，单位 token
+  context_safety_tokens: 256  # 预算预留 token
+runtime:
+  experiment_root: workspace/experiments  # Stage 2 输出根
+  cache_isolation_report: ''  # 已验证的部署缓存报告
+  allow_shared_cache: false  # 探索性跨组共享缓存需显式开启
+  retry_cooldown_seconds: 60  # 样本恢复冷却秒数
+  max_recovery_cycles_per_launch: 3  # 每次启动的恢复周期上限
+  retry_max_wait_seconds: 60  # 单次退避等待上限，单位秒
+diagnostics:
+  debug_candidates: false  # 内部轨迹保留整个候选池，增加日志开销
+evaluation:
+  experiment_dir: ''  # 可直接指定历史实验目录
+  modes: []  # 空列表表示所有组
+  limit: null  # 空值表示不加样本上限
+  repeat_ids: []  # 空列表表示所有 repeat
+model:
+  graph:
+    mode: local  # local 或 api
+    workers: 6  # API 并发数，本地分支沿用既有单 worker 行为
+    local_base_url: http://127.0.0.1:18082/v1  # 仅允许回环地址
+    local_model: Qwen3-4B-Instruct-2507  # 本地模型名称
+    revision: ''  # 本地模型修订号
+    enable_thinking: false  # Stage 2 固定关闭
+    thinking_control: non_thinking_model  # 部署对应的 Thinking 控制
+    temperature: 0.2  # 采样温度
+    max_output_tokens: 220  # 每请求输出上限，单位 token
+    request_timeout_seconds: 240  # 单请求超时秒数
+    max_http_attempts: 5  # 每代最大 HTTP 尝试数
+  agent:
+    mode: local  # local 或 api
+    workers: 6  # API 并发数，本地分支沿用既有单 worker 行为
+    local_base_url: http://127.0.0.1:18082/v1  # 仅允许回环地址
+    local_model: Qwen3-4B-Instruct-2507  # 本地模型名称
+    revision: ''  # 本地模型修订号
+    enable_thinking: false  # Stage 2 固定关闭
+    thinking_control: non_thinking_model  # 部署对应的 Thinking 控制
+    temperature: 0.0  # 采样温度
+    max_output_tokens: 2048  # 每请求输出上限，单位 token
+    request_timeout_seconds: 240  # 单请求超时秒数
+    max_http_attempts: 5  # 每代最大 HTTP 尝试数
+    regenerate_temperature: 0.2  # 协议修复请求温度
+    tokenizer_path: workspace/models/Qwen3-4B-Instruct-2507  # 本地 tokenizer 路径
+    chat_template_file: ''  # 可选独立 chat template 路径

@@ -12,3 +12,4 @@ peft==0.17.1
 torch-geometric==2.6.1
 ruff==0.14.4
 bitsandbytes==0.45.5
+PyYAML==6.0.4

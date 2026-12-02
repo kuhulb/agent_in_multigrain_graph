@@ -6,7 +6,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import asdict
 from pathlib import Path
-import argparse
 import json
 import re
 import sqlite3
@@ -40,21 +39,20 @@ from multigrain.agent.protocol import (
     tool_schemas,
     validate_prediction,
 )
-from multigrain.experiment.plan import TARGET_SPLITS, freeze_inputs
+from multigrain.experiment.plan import freeze_inputs
 from multigrain.graph.artifacts import load_search_data
-from multigrain.infra.concurrency import StageBusy, bounded_jobs, process_lock, worker_count
+from multigrain.infra.concurrency import bounded_jobs, process_lock, worker_count
 from multigrain.infra.config import (
     boolean,
     config_path,
     csv_values,
     integer,
-    load_env,
     public_config,
     record_launch,
     stage_fingerprint,
 )
-from multigrain.infra.errors import ConfigFailure, RetryLater
-from multigrain.infra.files import digest, ordered_json, read_json, write_json
+from multigrain.infra.errors import ConfigFailure
+from multigrain.infra.files import digest, ordered_json, read_json, redact, write_json
 from multigrain.infra.llm import api_runtime, request_model
 from multigrain.infra.storage import Store
 from multigrain.retrieval.cache import PPRCache
@@ -419,6 +417,7 @@ def run(c, *, capability_only=False):
                 repeat_ids=repeats,
                 plan=plan,
                 cache_isolation=isolation,
+                effective_config=redact(c.get("_public_snapshot")),
                 run_namespace=namespace,
                 mode_namespaces=c["_cache_namespaces"],
                 probe_namespace_prefix=c["_probe_namespace"],
@@ -452,43 +451,6 @@ def run(c, *, capability_only=False):
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--env", default="experiment.env")
-    parser.add_argument("--target-split", choices=TARGET_SPLITS)
-    parser.add_argument("--target-limit", type=int)
-    parser.add_argument("--target-seed", type=int)
-    parser.add_argument("--target-plan", help="Use an existing evaluation node plan")
-    parser.add_argument("--experiment-id")
-    parser.add_argument("--capability-only", action="store_true",
-                        help="Verify the selected tool schema without running classification tasks")
-    args = parser.parse_args()
-    try:
-        public = load_env(args.env)
-        agent_modes(public)
-        RetrievalSettings.from_config(public)
-    except ConfigFailure as error:
-        parser.error(str(error))
-    c = load_env(args.env, model_stage="AGENT")
-    if args.experiment_id:
-        c["EXPERIMENT_ID"] = args.experiment_id
-    if args.target_plan:
-        c["AGENT_TARGET_PLAN"] = args.target_plan
-    if c.get("AGENT_TARGET_PLAN") and any(
-        value is not None for value in (args.target_split, args.target_limit, args.target_seed)
-    ):
-        parser.error("A target plan cannot be combined with explicit split, limit, or seed flags")
-    for name in ("split", "limit", "seed"):
-        value = getattr(args, "target_" + name)
-        if value is not None:
-            c["AGENT_TARGET_" + name.upper()] = str(value)
-    for cycle in range(integer(c, "MAX_RECOVERY_CYCLES_PER_LAUNCH", 3, 1)):
-        try:
-            raise SystemExit(run(c, capability_only=args.capability_only))
-        except RetryLater:
-            if cycle + 1 < integer(c, "MAX_RECOVERY_CYCLES_PER_LAUNCH", 3, 1):
-                time.sleep(integer(c, "RETRY_COOLDOWN_SECONDS", 60))
-        except StageBusy as error:
-            raise SystemExit(str(error)) from None
-        except ConfigFailure as error:
-            raise SystemExit(str(error)) from None
-    raise SystemExit(2)
+    from multigrain.cli import legacy_main
+
+    legacy_main('infer')

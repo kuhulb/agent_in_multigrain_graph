@@ -5,14 +5,12 @@ from __future__ import annotations
 from collections import Counter
 from contextlib import closing
 from pathlib import Path
-import argparse
 import csv
 import io
 import json
 import sqlite3
 
 from multigrain.evaluation.metrics import metrics, token_summary
-from multigrain.infra.config import config_path, csv_values, load_env
 from multigrain.infra.files import atomic_bytes, digest, read_json, write_json, write_jsonl
 from multigrain.infra.storage import result_for_task
 from multigrain.infra.usage import TOKEN_FIELDS, usage_for
@@ -407,32 +405,6 @@ def evaluate(folder, options):
 
 
 def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("--env", default="experiment.env")
-    p.add_argument("--experiment-dir")
-    p.add_argument("--limit", type=int)
-    p.add_argument("--modes", nargs="+")
-    p.add_argument("--repeat-ids", type=int, nargs="+")
-    p.add_argument("--targets", type=int, nargs="+")
-    args = p.parse_args()
-    c = load_env(args.env)
-    if args.experiment_dir:
-        c["EVAL_EXPERIMENT_DIR"] = args.experiment_dir
-    folder = (
-        config_path(c, "EVAL_EXPERIMENT_DIR")
-        if c.get("EVAL_EXPERIMENT_DIR")
-        else config_path(c, "EXPERIMENT_ROOT") / c["EXPERIMENT_ID"]
-    )
-    options = {
-        "limit": args.limit
-        if args.limit is not None
-        else int(c["EVAL_LIMIT"])
-        if c.get("EVAL_LIMIT")
-        else None,
-        "modes": args.modes or csv_values(c, "EVAL_MODES") or None,
-        "repeat_ids": args.repeat_ids
-        if args.repeat_ids is not None
-        else [int(x) for x in csv_values(c, "EVAL_REPEAT_IDS")] or None,
-        "targets": args.targets,
-    }
-    evaluate(folder, options)
+    from multigrain.cli import legacy_main
+
+    legacy_main('evaluate')

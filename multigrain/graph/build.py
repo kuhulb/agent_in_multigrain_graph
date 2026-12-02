@@ -6,7 +6,6 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
-import argparse
 import subprocess
 import time
 
@@ -19,7 +18,6 @@ from multigrain.infra.config import (
     boolean,
     config_path,
     integer,
-    load_env,
     public_config,
     record_launch,
     stage_fingerprint,
@@ -199,22 +197,17 @@ def build(c):
         return folder
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--env", default="experiment.env")
-    args = parser.parse_args()
-    c = load_env(args.env, model_stage="GRAPH")
+def build_with_recovery(c, build_fn):
     cycles = integer(c, "MAX_RECOVERY_CYCLES_PER_LAUNCH", 3, 1)
     for cycle in range(cycles):
         try:
-            build(c)
-            return
+            return build_fn(c)
         except RetryLater as e:
             print("BUILD_RETRY_PENDING", e, flush=True)
             if cycle + 1 < cycles:
                 time.sleep(integer(c, "RETRY_COOLDOWN_SECONDS", 60))
-        except StageBusy as error:
-            raise SystemExit(str(error)) from None
+        except StageBusy:
+            raise
         except Exception as e:
             import traceback
 
@@ -230,4 +223,10 @@ def main():
                 )
                 store.export(folder / "debug/exports")
             raise
-    raise SystemExit(2)
+    raise RetryLater("Build recovery allowance exhausted")
+
+
+def main():
+    from multigrain.cli import legacy_main
+
+    legacy_main('build')

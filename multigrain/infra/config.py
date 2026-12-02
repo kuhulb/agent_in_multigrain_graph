@@ -71,10 +71,10 @@ def load_env(path, model_stage=None):
     return values
 
 
-def load_remote_model(c, prefix):
+def load_remote_model(c, prefix, *, public_parameters=False, project_root=None):
     from dotenv import dotenv_values
 
-    profile_path = REMOTE_API_PATH
+    profile_path = Path(project_root) / "private/remote_api.env" if project_root else REMOTE_API_PATH
     if not profile_path.is_file():
         raise ConfigFailure("Create private/remote_api.env from remote_api.env.example")
     if profile_path.is_symlink() or profile_path.stat().st_mode & 0o077:
@@ -83,7 +83,7 @@ def load_remote_model(c, prefix):
     section = prefix + "_API_"
     private = {k[len(section) :]: v for k, v in profile.items() if k.startswith(section) and v}
     required = ["BASE_URL", "MODEL", "KEY"]
-    if prefix == "AGENT":
+    if prefix == "AGENT" and not public_parameters:
         required.append("CONTEXT_WINDOW_TOKENS")
     for field in required:
         if field not in private:
@@ -111,10 +111,14 @@ def load_remote_model(c, prefix):
     choice = private.get("TOOL_CHOICE", "auto")
     if choice not in {"auto", "required"}:
         raise ConfigFailure("Remote tool choice must be auto or required")
-    if private.get("ENABLE_THINKING", "false") not in {"true", "false"}:
+    parameters = (
+        {key.removeprefix(prefix + "_"): value for key, value in c.items() if key.startswith(prefix + "_")}
+        if public_parameters else private
+    )
+    if parameters.get("ENABLE_THINKING", "false") not in {"true", "false"}:
         raise ConfigFailure("ENABLE_THINKING must be true or false")
-    thinking = private.get("ENABLE_THINKING", "false") == "true"
-    control = private.get(
+    thinking = parameters.get("ENABLE_THINKING", "false") == "true"
+    control = parameters.get(
         "THINKING_CONTROL", "deepseek" if adapter == "deepseek" else "non_thinking_model"
     )
     if control not in {"deepseek", "non_thinking_model", "reasoning_effort_none"}:
@@ -159,6 +163,8 @@ def load_remote_model(c, prefix):
         "MAX_HTTP_ATTEMPTS": "5",
         "CONTEXT_SAFETY_TOKENS": "1024",
     }
+    if public_parameters:
+        overrides = {key: overrides[key] for key in ("LLM_MODEL", "MODEL_REVISION")}
     hidden = {
         prefix + "_" + name: private.get(field, defaults.get(field, ""))
         for name, field in overrides.items()
@@ -171,9 +177,10 @@ def load_remote_model(c, prefix):
                 path = profile_path.parent.parent / path
             hidden[prefix + "_" + field] = str(path)
             _SECRET_VALUES.add(str(path))
-    hidden.update(
-        {prefix + "_ENABLE_THINKING": str(thinking).lower(), prefix + "_THINKING_CONTROL": control}
-    )
+    if not public_parameters:
+        hidden.update(
+            {prefix + "_ENABLE_THINKING": str(thinking).lower(), prefix + "_THINKING_CONTROL": control}
+        )
     c.update(hidden)
     c["_hidden_model_keys"] = set(hidden) | {prefix + "_LLM_BASE_URL"}
     c["_remote_identity"] = digest(
