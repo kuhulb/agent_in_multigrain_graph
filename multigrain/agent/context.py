@@ -87,7 +87,7 @@ def make_sample_state(data, target, mode, classes, c, counter=None, *, repeat=0,
         community["similarity_to_target"] = target_similarity(data, s, "coarse", home)
         s["first_seen_step"][community["ref"]] = 0
         blocks.append(node_text(
-            f"Target community {community['ref']}", community["text"],
+            f"Target coarse-grained node {community['ref']}", community["text"],
             degree=community["structure"]["degree"], members=community["structure"]["size"],
             similarity=community["similarity_to_target"],
         ))
@@ -268,7 +268,7 @@ def pack_tool_batch(data, start, assistant, calls, c, counter, schemas, *, repea
                     result["spent"]["center_queries"] += call["name"] == "search_neighbors"
                     result["spent"]["evidence_chars"] += sum(len(e["text"]) for e in new)
                 counts = state["counts"]
-                if row["status"] in ("invalid_center", "invalid_args", "mode_forbidden"):
+                if row["status"] in ("invalid_center", "invalid_args", "mode_forbidden", "initial_coarse_search_required"):
                     counts["invalid_queries"] += 1
                 elif row["status"] == "duplicate_source_query":
                     counts["duplicate_queries"] += 1

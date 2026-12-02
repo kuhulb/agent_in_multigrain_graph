@@ -76,8 +76,16 @@ def tool_schemas(classes, c=None, *, mode):
     description = (
         f"Retrieve 1-hop neighbors of previously seen {subject}, ranked by relevance to the target node. "
     )
+    if mode in ("fine_only", "multi"):
+        description += "Query an F: node to retrieve its 1-hop fine-grained neighbors in the original graph. "
+    if mode in ("coarse_only", "multi"):
+        description += "Query a C: node to retrieve its 1-hop coarse-grained neighbors in the coarse graph. "
     if mode == "multi":
-        description += "F: denotes a fine-grained node and C: denotes a coarse-grained node. "
+        description += (
+            'F: denotes a fine-grained node and C: denotes a coarse-grained node. '
+            '[["F:125", 3]] retrieves fine-grained neighbors. '
+            '[["C:12", 3]] retrieves coarse-grained neighbors. '
+        )
     description += (
         "Previously seen nodes count toward k and are referenced by ID. Query each node only once with this tool."
     )

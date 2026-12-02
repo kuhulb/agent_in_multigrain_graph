@@ -63,7 +63,7 @@ def remaining(state, c):
     if state["mode"] == "multi":
         counts = state["counts"]
         budget["fine_grained_queries"] = max(
-            0, integer(c, "AGENT_MULTI_MAX_FINE_QUERIES", 2)
+            0, integer(c, "AGENT_MULTI_MAX_FINE_QUERIES", 3)
             - counts["fine_center_queries"] - counts["community_calls"],
         )
     return budget

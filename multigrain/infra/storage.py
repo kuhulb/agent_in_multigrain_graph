@@ -289,6 +289,7 @@ def result_for_task(db, key, task, include_trace=True):
                     protocol["semantic_query_errors"] += (
                         "_pair_error" not in query_args and source["status"] in (
                             "invalid_center", "invalid_args", "mode_forbidden", "duplicate",
+                            "initial_coarse_search_required",
                         )
                     )
                     protocol["queries_without_new_text"] += source["executed"] and not any(

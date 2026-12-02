@@ -33,8 +33,9 @@ MODE_STRATEGIES = {
     "multi": (
         "Use the target node's text as the primary evidence. Other nodes provide supplementary evidence and may have "
         "different topics from the target node.\n\n"
-        "If the available evidence is sufficient, predict directly. Otherwise, first search the neighbors of "
-        "coarse-grained nodes to obtain broader semantic context and discover relevant communities.\n\n"
+        "If the available evidence is sufficient, predict directly. Otherwise, first retrieve the neighbors of "
+        "the target coarse-grained node using search_neighbors, provided that it has neighbors. After this "
+        "initial coarse-grained search, freely choose subsequent search operations according to the available evidence.\n\n"
         "Reassess the available evidence after each search. If further coarse-grained searches are unlikely to "
         "provide useful evidence, explore the fine-grained graph.\n\n"
         "Search fine-grained neighbors to obtain local evidence along the original graph structure. Expand other "

@@ -87,6 +87,7 @@ def test_equal_duplicate_json_keys_and_invalid_node_spelling():
     {"node": "F:0", "center": "C:0", "k": 1}, [42, 1], {"node": "F:0", "k": 1, "extra": True},
 ])
 def test_partial_pairs_do_not_remove_legal_queries(data, config, bad):
+    data["coarse_adj"][0] = {}
     final, results = pack(data, config, [call("search_neighbors", {
         "search": [["F:0", 1], bad], "reason": "Get related evidence.",
     })])
@@ -142,6 +143,14 @@ def test_schema_variant_and_field_order_are_global(config, variant, mode):
                 assert outer["description"].endswith("k must be an integer from 1 to 10.")
     if mode != "multi":
         assert "expand_community" not in names(tools)
+    description = tools[0]["function"]["description"]
+    assert ("Query an F: node to retrieve its 1-hop fine-grained neighbors in the original graph."
+            in description) == (mode != "coarse_only")
+    assert ("Query a C: node to retrieve its 1-hop coarse-grained neighbors in the coarse graph."
+            in description) == (mode != "fine_only")
+    if mode == "multi":
+        assert '[["F:125", 3]] retrieves fine-grained neighbors.' in description
+        assert '[["C:12", 3]] retrieves coarse-grained neighbors.' in description
     neighbor_search = tools[0]["function"]["parameters"]["properties"]["search"]
     assert "Choose k according to the evidence needed and node degree." in neighbor_search["description"]
     assert "starting point" not in neighbor_search["description"]
@@ -280,6 +289,7 @@ def test_repeated_semantic_error_uses_one_repair_then_forces_prediction(
 
 
 def test_seen_only_relation_is_progress_and_never_a_repeated_error(data, config):
+    data["coarse_adj"][0] = {}
     state = agent_context.make_sample_state(data, 0, "multi", CLASSES, config)
     state["seen_fine"].append(1)
     state["first_seen_step"]["F:1"] = 0
@@ -324,6 +334,7 @@ def test_flat_f1510_is_not_a_different_action_and_pair_errors_are_not_silent(dat
 
 
 def test_partial_compatibility_history_keeps_invalid_item_and_position(data, config):
+    data["coarse_adj"][0] = {}
     malformed = {"node": "F:2"}  # k is absent, so no action is inferred for this item.
     calls = [call("search_neighbors", {"queries": [
         {"center": "F:0", "k": 1}, malformed,
