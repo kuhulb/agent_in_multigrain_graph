@@ -557,18 +557,18 @@ def test_initial_api_payload_keeps_evidence_and_allows_direct_prediction(
             "Reassess the available evidence after each search. Predict as soon as the evidence is sufficient."
         ),
         "multi": (
-            "Use the target node's text as the primary evidence. Other nodes provide supplementary evidence "
-            "and may have different topics from the target node.\n\n"
-            "Predict directly if the available evidence is sufficient.\n\n"
-            "Use the coarse-grained graph to explore relevant semantic regions efficiently.\n\n"
-            "Search fine-grained neighbors to obtain local evidence along the original graph structure. "
-            "Expand other relevant communities to obtain detailed member-level evidence, including evidence "
-            "from more distant regions of the graph.\n\n"
-            "The target node's own community summary is already provided. Do not expand that community. "
-            "Use fine-grained neighbor search when additional local evidence is needed.\n\n"
-            "Fine-grained neighbor searches and community expansions share a limited fine-grained query budget. "
-            "Use them selectively when additional detailed evidence is likely to improve the classification.\n\n"
-            "Reassess the available evidence after each search and predict as soon as it is sufficient."
+            "Use the target node's text as the primary evidence. Other nodes provide supplementary evidence and may have "
+            "different topics from the target node.\n\n"
+            "If the available evidence is sufficient, predict directly. Otherwise, first search the neighbors of "
+            "coarse-grained nodes to obtain broader semantic context and discover relevant communities.\n\n"
+            "Reassess the available evidence after each search. If further coarse-grained searches are unlikely to "
+            "provide useful evidence, explore the fine-grained graph.\n\n"
+            "Search fine-grained neighbors to obtain local evidence along the original graph structure. Expand other "
+            "relevant coarse-grained nodes to obtain detailed member-level evidence from their communities.\n\n"
+            "Do not expand the target node's own coarse-grained node.\n\n"
+            "Fine-grained neighbor searches and community expansions share a limited fine-grained query budget. Use them "
+            "selectively.\n\n"
+            "Predict as soon as the available evidence is sufficient."
         ),
     }
     assert system == (
