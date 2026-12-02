@@ -7,8 +7,9 @@ import random
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from experiment_io import config_path, file_hash, load_env, read_json, write_json
-from main import TARGET_SPLITS, load_evaluation_labels
+from multigrain.infra.config import config_path, load_env
+from multigrain.infra.files import file_hash, read_json, write_json
+from multigrain.experiment.plan import TARGET_SPLITS, load_evaluation_labels
 
 
 def sample_targets(rows, split, size, seed):

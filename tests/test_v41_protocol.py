@@ -7,9 +7,14 @@ from pathlib import Path
 import httpx
 import pytest
 
-import main
+import multigrain.agent.context as agent_context
+import multigrain.agent.loop as agent_loop
+import multigrain.agent.prompts as agent_prompts
+import multigrain.agent.protocol as agent_protocol
 import test_experiment as baseline
-from experiment_io import AGENT_ALGORITHM, Store, result_for_task, usage_for
+from multigrain.infra.storage import Store, result_for_task
+from multigrain.infra.usage import usage_for
+from multigrain.version import AGENT_ALGORITHM
 from test_experiment import CLASSES, call, names, native_response, one_token, pack, refs, sample
 
 config = baseline.config
@@ -35,7 +40,7 @@ data = baseline.data
 def test_unambiguous_normalization(args, expected, tool):
     original = copy.deepcopy(args)
     args = dict(args, reason={"original": "nonstring reason"})
-    result = main.normalize_search(args, tool)
+    result = agent_protocol.normalize_search(args, tool)
     assert result["normalized_arguments"] == {"search": expected, "reason": {"original": "nonstring reason"}}
     field = "community" if tool == "expand_community" else "center"
     assert result["queries"] == [{field: node, "k": k} for node, k in expected]
@@ -53,8 +58,8 @@ def test_unambiguous_normalization(args, expected, tool):
     {"search": [["C:0", 1]], "queries": [["C:0"]]},
 ])
 def test_ambiguous_or_missing_root_intent_is_fatal(args):
-    with pytest.raises(main.CallError) as error:
-        main.normalize_search(args, "search_neighbors")
+    with pytest.raises(agent_protocol.CallError) as error:
+        agent_protocol.normalize_search(args, "search_neighbors")
     assert error.value.code == "INVALID_SEARCH"
 
 
@@ -67,13 +72,13 @@ def test_ambiguous_or_missing_root_intent_is_fatal(args):
     '{"search":[["F:0",1]]',
 ])
 def test_no_duplicate_key_guessing_or_pseudo_json(raw):
-    with pytest.raises(main.CallError, match="valid JSON"):
-        main.arguments({"arguments": raw})
+    with pytest.raises(agent_protocol.CallError, match="valid JSON"):
+        agent_protocol.arguments({"arguments": raw})
 
 
 def test_equal_duplicate_json_keys_and_invalid_node_spelling():
-    assert main.arguments({"arguments": '{"search":[["F:0",1]],"search":[["F:0",1]]}'}) == {"search": [["F:0", 1]]}
-    item = main.normalize_search({"search": [["f:00", 1]]}, "search_neighbors")
+    assert agent_protocol.arguments({"arguments": '{"search":[["F:0",1]],"search":[["F:0",1]]}'}) == {"search": [["F:0", 1]]}
+    item = agent_protocol.normalize_search({"search": [["f:00", 1]]}, "search_neighbors")
     assert item["queries"][0]["center"] == "F:00"
 
 
@@ -104,7 +109,7 @@ def test_k_is_never_coerced_clamped_or_defaulted(data, config, k):
 @pytest.mark.parametrize("mode", ["fine_only", "coarse_only", "multi"])
 def test_v40_legal_queries_match_v41_exact_execution(data, config, mode):
     node = "F:0" if mode == "fine_only" else "C:0"
-    first = main.make_sample_state(data, 0, mode, CLASSES, config)
+    first = agent_context.make_sample_state(data, 0, mode, CLASSES, config)
     first["counts"]["model_rounds"] = 1
     old_state, old = pack(data, config, [call("search_neighbors", {"queries": [{"center": node, "k": 2}]})], first)
     new_state, new = pack(data, config, [call("search_neighbors", {"search": [[node, 2]]})], first)
@@ -119,7 +124,7 @@ def test_v40_legal_queries_match_v41_exact_execution(data, config, mode):
 @pytest.mark.parametrize("mode", ["fine_only", "coarse_only", "multi"])
 def test_schema_variant_and_field_order_are_global(config, variant, mode):
     config["AGENT_SEARCH_SCHEMA_VARIANT"] = variant
-    tools = main.tool_schemas(CLASSES, config, mode=mode)
+    tools = agent_protocol.tool_schemas(CLASSES, config, mode=mode)
     for tool in tools:
         props = tool["function"]["parameters"]["properties"]
         required = tool["function"]["parameters"]["required"]
@@ -158,7 +163,7 @@ def synthetic_run(data, config, tmp_path, monkeypatch, decisions, mode="multi", 
     store = Store(tmp_path / "v41.sqlite")
     store.pin("agent_protocol", AGENT_ALGORITHM)
     task = sample(data, config, mode)
-    schemas = main.tool_schemas(CLASSES, config, mode=mode)
+    schemas = agent_protocol.tool_schemas(CLASSES, config, mode=mode)
     return store, task, schemas, received
 
 
@@ -172,7 +177,7 @@ def test_compatibility_rewrites_only_new_valid_history(data, config, tmp_path, m
     final = native_response([call("predict", {"prediction": "a", "reason": "Sufficient."}, id="p")])
     store, task, schemas, received = synthetic_run(data, config, tmp_path, monkeypatch, [first, final], mode="fine_only")
     for _ in range(2):
-        main.handle_round(store, "t", task, data, config, CLASSES, schemas, one_token)
+        agent_loop.handle_round(store, "t", task, data, config, CLASSES, schemas, one_token)
     assert task["status"] == "submitted" and task["state"]["counts"]["graph_tool_calls"] == 1
     assistant = received[1]["messages"][2]
     assert assistant["content"] == "Preserve the full ordinary text."
@@ -208,11 +213,11 @@ def test_missing_search_intent_rolls_back_with_specific_temporary_prompt(data, c
     ]
     store, task, schemas, received = synthetic_run(data, config, tmp_path, monkeypatch, decisions)
     original = copy.deepcopy(task["state"])
-    main.handle_round(store, "t", task, data, config, CLASSES, schemas, one_token)
+    agent_loop.handle_round(store, "t", task, data, config, CLASSES, schemas, one_token)
     assert task["active"]["generation"] == 1
     assert task["state"] == original
-    main.handle_round(store, "t", task, data, config, CLASSES, schemas, one_token)
-    assert received[1]["messages"] == original["messages"] + [{"role": "user", "content": main.SEARCH_RETRY_PROMPT}]
+    agent_loop.handle_round(store, "t", task, data, config, CLASSES, schemas, one_token)
+    assert received[1]["messages"] == original["messages"] + [{"role": "user", "content": agent_prompts.SEARCH_RETRY_PROMPT}]
     assert task["state"]["messages"][:2] == original["messages"]
     assert task["state"]["messages"][2]["tool_calls"][0]["id"] == "p"
     assert usage_for(store.db, "t")["total_tokens"] == 30
@@ -228,7 +233,7 @@ def test_invalid_search_alongside_predict_still_rolls_back(data, config, tmp_pat
         call("predict", {"prediction": "a"}, id="p"),
     ])
     store, task, schemas, received = synthetic_run(data, config, tmp_path, monkeypatch, [raw])
-    main.handle_round(store, "t", task, data, config, CLASSES, schemas, one_token)
+    agent_loop.handle_round(store, "t", task, data, config, CLASSES, schemas, one_token)
     assert task["status"] == "running" and task["active"]["generation"] == 1
     assert task.get("prediction") is None and task["state"]["counts"]["graph_tool_calls"] == 0
 
@@ -243,21 +248,21 @@ def test_repeated_semantic_error_uses_one_repair_then_forces_prediction(
     responses = [bad("first"), bad("second"), repaired if successful_repair else bad("third"), final]
     store, task, schemas, received = synthetic_run(data, config, tmp_path, monkeypatch, responses, mode="fine_only")
     for index in range(4):
-        main.handle_round(store, "t", task, data, config, CLASSES, schemas, one_token)
+        agent_loop.handle_round(store, "t", task, data, config, CLASSES, schemas, one_token)
         # Exercise persisted active/start recovery after every attempt.
         task = store.task("t")
         if index == 1:
             assert task["active"]["generation"] == 1 and task["state"]["counts"]["model_rounds"] == 1
     assert task["status"] == "submitted" and task["state"]["counts"]["model_rounds"] == 3
     assert task["state"]["counts"]["graph_tool_calls"] == int(successful_repair)
-    assert received[2]["messages"] == received[1]["messages"] + [{"role": "user", "content": main.SEARCH_RETRY_PROMPT}]
+    assert received[2]["messages"] == received[1]["messages"] + [{"role": "user", "content": agent_prompts.SEARCH_RETRY_PROMPT}]
     if not successful_repair:
         assert names(received[3]["tools"]) == ["predict"]
         assert task["submit_trigger"] == "repeated_invalid_action"
         assert "third" not in json.dumps(task["state"]["messages"]) and "second" not in json.dumps(task["state"]["messages"])
     else:
         assert task["submit_trigger"] == "model"
-    assert not any(m.get("content") == main.SEARCH_RETRY_PROMPT for m in task["state"]["messages"])
+    assert not any(m.get("content") == agent_prompts.SEARCH_RETRY_PROMPT for m in task["state"]["messages"])
     assert usage_for(store.db, "t")["attempts"] == 4 and usage_for(store.db, "t")["total_tokens"] == 60
     dest = os.environ.get("V41_ACCEPTANCE_OUTPUT")
     if dest and not successful_repair:
@@ -272,13 +277,13 @@ def test_repeated_semantic_error_uses_one_repair_then_forces_prediction(
 
 
 def test_seen_only_relation_is_progress_and_never_a_repeated_error(data, config):
-    state = main.make_sample_state(data, 0, "multi", CLASSES, config)
+    state = agent_context.make_sample_state(data, 0, "multi", CLASSES, config)
     state["seen_fine"].append(1)
     state["first_seen_step"]["F:1"] = 0
     state["counts"]["model_rounds"] = 1
     calls = [call("search_neighbors", {"search": [["F:0", 1]]})]
     next_state, results = pack(data, config, calls, state)
-    assert main.invalid_signature(calls, results) is None
+    assert agent_loop.invalid_signature(calls, results) is None
     assert results[0]["by_source"][0]["executed"] and not results[0]["new_evidence"]
     assert next_state["counts"]["graph_tool_calls"] == 1
 
@@ -288,19 +293,19 @@ def test_no_prediction_request_after_repetition_exhausts_request_allowance(data,
     responses = [native_response([call("search_neighbors", {"search": [["F:5", 1]]}, id=f"bad{i}")]) for i in range(3)]
     store, task, schemas, received = synthetic_run(data, config, tmp_path, monkeypatch, responses, mode="fine_only")
     for _ in range(3):
-        main.handle_round(store, "t", task, data, config, CLASSES, schemas, one_token)
+        agent_loop.handle_round(store, "t", task, data, config, CLASSES, schemas, one_token)
     assert len(received) == 3 and task["status"] == "protocol_failure"
 
 
 def test_flat_f1510_is_not_a_different_action_and_pair_errors_are_not_silent(data, config):
     payload = {"center": "F:1510", "k": 3, "reason": "Related neighbors may clarify the topic."}
-    result = main.normalize_search(payload, "search_neighbors")
+    result = agent_protocol.normalize_search(payload, "search_neighbors")
     assert result["queries"] == [{"center": "F:1510", "k": 3}]
     assert result["normalized_arguments"]["search"] == [["F:1510", 3]]
     data["fine_adj"].extend([[] for _ in range(1511 - len(data["fine_adj"]))])
     data["fine_texts"].extend(["Synthetic node" for _ in range(1511 - len(data["fine_texts"]))])
     data["fine_adj"][1510] = [1]
-    state = main.make_sample_state(data, 0, "fine_only", CLASSES, config)
+    state = agent_context.make_sample_state(data, 0, "fine_only", CLASSES, config)
     state["seen_fine"].append(1510)
     state["first_seen_step"]["F:1510"] = 0
     state["counts"]["model_rounds"] = 1

@@ -101,7 +101,9 @@ def distribution(rows):
 def result_tables(rows, labels, modes, sessions, intervals, search_traces):
     perf, tokens, timing, searches = [], [], [], []
     aggregate_run = run_cost(sessions)
-    declared_modes = {tuple(session["modes"]) for session in sessions if not session["capability_only"]}
+    inference_sessions = [session for session in sessions if not session["capability_only"]]
+    declared_modes = {tuple(session["modes"]) for session in inference_sessions}
+    inference_run = run_cost(inference_sessions)
     lookup = {row["fine_id"]: row["truth"] for row in labels["targets"]}
     classes = [value["class_id"] for value in labels["classes"]]
     for mode in modes:
@@ -125,21 +127,22 @@ def result_tables(rows, labels, modes, sessions, intervals, search_traces):
             "mode": mode,
             "terminal": distribution([sample_cost(intervals.get(r.get("task_key"), ()), True) for r in terminal]),
             "submitted": distribution([sample_cost(intervals.get(r.get("task_key"), ()), True) for r in submitted]),
-            "independent_run_seconds": aggregate_run["run_active_seconds"] if declared_modes == {(mode,)} else None,
+            "independent_run_seconds": inference_run["run_active_seconds"] if declared_modes == {(mode,)} else None,
         })
         traces = [trace for row in group for trace in search_traces.get(row.get("task_key"), ())]
+        known_queries = bool(traces) or any("duplicate_source_queries" in row.get("counts", {}) for row in group)
         searches.append({
             "mode": mode,
             **{field: observed_sum(r.get("counts", {}).get(field) for r in group) for field in (
                 "new_fine_nodes", "new_coarse_nodes", "logical_queries", "duplicate_source_queries",
                 "invalid_queries", "retrieved_chars", "initial_evidence_chars",
             )},
-            "requested_sources": len(traces) if traces else None,
+            "requested_sources": len(traces) if known_queries else None,
             "executions_including_replay": observed_sum(t.get("execution_attempts") for t in traces),
-            "successful_sources": sum(t.get("status") in ("ok", "empty", "partial") for t in traces) if traces else None,
+            "successful_sources": sum(t.get("status") in ("ok", "empty", "partial") for t in traces) if known_queries else None,
             "no_new_successful_sources": sum(
                 t.get("status") in ("ok", "empty", "partial") and t.get("new_count") == 0 for t in traces
-            ) if traces else None,
+            ) if known_queries else None,
             **{key: observed_sum(t.get(key) for t in traces) for key in (
                 "candidate_count", "selected_count", "returned_count", "seen_count", "truncated_count",
             )},

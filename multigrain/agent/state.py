@@ -63,6 +63,7 @@ def remaining(state, c):
 
 
 def source_progress(state, level, node, expand):
+    """The presence of a key marks a completed source, even if it delivered no nodes."""
     if expand:
         return state["community_sent"], str(node)
     return state["neighbor_sent"], f"{level}:{node}"

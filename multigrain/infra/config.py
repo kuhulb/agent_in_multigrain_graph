@@ -76,7 +76,7 @@ def load_remote_model(c, prefix, *, public_parameters=False, project_root=None):
 
     profile_path = Path(project_root) / "private/remote_api.env" if project_root else REMOTE_API_PATH
     if not profile_path.is_file():
-        raise ConfigFailure("Create private/remote_api.env from remote_api.env.example")
+        raise ConfigFailure("Create private/remote_api.env from configs/remote_api.env.example")
     if profile_path.is_symlink() or profile_path.stat().st_mode & 0o077:
         raise ConfigFailure("private/remote_api.env must be a regular private file (chmod 600)")
     profile = dict(dotenv_values(profile_path, interpolate=False))

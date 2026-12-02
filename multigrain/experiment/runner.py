@@ -475,9 +475,3 @@ def run(c, *, capability_only=False):
         print("INFERENCE_FINISHED", folder, "incomplete=", incomplete, flush=True)
         session["status"] = "partial" if incomplete else "finished"
         return 2 if incomplete else 0
-
-
-def main():
-    from multigrain.cli import legacy_main
-
-    legacy_main('infer')

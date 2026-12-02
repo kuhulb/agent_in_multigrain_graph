@@ -171,3 +171,44 @@ def test_legacy_missing_timing_is_unknown(tmp_path):
     old = sample_cost(samples.get("any", ()), True)
     assert old["sample_active_seconds"] is old["sample_end_to_end_seconds"] is None
     assert all(value is None for value in old["phase_seconds"].values())
+
+
+def test_single_flight_wait_is_separate_from_lookup_and_not_double_counted(monkeypatch):
+    from concurrent.futures import Future
+    from threading import Event
+    from multigrain.retrieval import cache as cache_module
+    from multigrain.retrieval.settings import PPRSettings
+
+    slow = Event()
+    waiting = Event()
+    release = Event()
+    compute = cache_module.personalized_pagerank
+
+    class ObservableFuture(Future):
+        def result(self):
+            waiting.set()
+            return super().result(timeout=5)
+
+    def compute_once(*args):
+        slow.set()
+        assert release.wait(5)
+        return compute(*args)
+
+    monkeypatch.setattr(cache_module, "Future", ObservableFuture)
+    monkeypatch.setattr(cache_module, "personalized_pagerank", compute_once)
+    cache = cache_module.PPRCache({"fine_adj": [[1], [0]]})
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(cache.get, "fine", 0, PPRSettings())
+        assert slow.wait(5)
+        second = executor.submit(cache.get, "fine", 0, PPRSettings())
+        try:
+            assert waiting.wait(5)
+            time.sleep(0.02)
+        finally:
+            release.set()
+        vector, missed = first.result()
+        same, waited = second.result()
+    assert vector is same and missed["compute_seconds"] >= 0.018
+    assert waited["cache_status"] == "wait" and waited["shared_wait_seconds"] >= 0.018
+    assert waited["compute_seconds"] is waited["preprocess_seconds"] is None
+    assert waited["lookup_seconds"] < waited["shared_wait_seconds"]

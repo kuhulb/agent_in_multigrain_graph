@@ -412,9 +412,3 @@ def evaluate(folder, options):
     )
     print("EVALUATION", output)
     return result
-
-
-def main():
-    from multigrain.cli import legacy_main
-
-    legacy_main('evaluate')

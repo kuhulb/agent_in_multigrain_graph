@@ -145,3 +145,13 @@ def test_offline_historical_query_without_version_is_explicitly_uncomparable(pro
     cfg = api.load_config("configs/cora.yaml", project_root=project_fixture)
     result = api.analyze_retrieval(cfg, history={"algorithm": "multigrain-agent-v4.2"})
     assert result["comparable"] is False
+
+
+def test_explicit_build_with_different_config_preserves_existing_ready_artifact(project_fixture):
+    cfg = api.load_config("configs/cora.yaml", project_root=project_fixture)
+    folder = project_fixture / cfg.dataset.graph
+    before = file_hash(folder / "build_manifest.json")
+    with pytest.raises(ConfigFailure, match="new build ID"):
+        api.build_graph(cfg, authorize=True)
+    assert file_hash(folder / "build_manifest.json") == before
+    assert not (folder / "build.sqlite").exists()

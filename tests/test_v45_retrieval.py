@@ -9,12 +9,19 @@ import networkx as nx
 import numpy as np
 import pytest
 
-import main
-from multigrain.agent import loop as agent_loop
+import multigrain.agent.context as agent_context
+import multigrain.agent.loop as agent_loop
+import multigrain.agent.protocol as agent_protocol
+import multigrain.experiment.runner as experiment_runner
+import multigrain.graph.artifacts as graph_artifacts
 from multigrain.retrieval import cache as ppr_cache, ranking as ranker
-import retrieval as ranking
+import multigrain.retrieval.cache as retrieval_cache
+import multigrain.retrieval.ppr as retrieval_ppr
+import multigrain.retrieval.ranking as retrieval_ranking
+import multigrain.retrieval.settings as retrieval_settings
 import test_experiment
-from experiment_io import ConfigFailure, Store
+from multigrain.infra.errors import ConfigFailure
+from multigrain.infra.storage import Store
 from test_experiment import (
     CLASSES,
     call,
@@ -45,13 +52,13 @@ def v45(base_data, base_config):
 
 
 def settings(config):
-    return ranking.RetrievalSettings.from_config(config)
+    return retrieval_settings.RetrievalSettings.from_config(config)
 
 
 def execute(data, config, state, calls, *, retriever=None, counter=one_token):
-    schemas = main.tool_schemas(CLASSES, config, mode=state["mode"])
+    schemas = agent_protocol.tool_schemas(CLASSES, config, mode=state["mode"])
     trace = {}
-    result_state, results = main.pack_tool_batch(
+    result_state, results = agent_context.pack_tool_batch(
         data, state, {}, calls, config, counter, schemas, retrieval=retriever, diagnostics=trace,
     )
     return result_state, results, list(trace.values())
@@ -84,7 +91,7 @@ def test_settings_defaults_and_round_trip():
     default = settings({})
     assert default.mode == "semantic_ppr" and default.semantic_weight == 0.5
     assert default.normalization == "rank" and not default.expose_structural_scores_to_agent
-    assert default.ppr == ranking.PPRSettings(0.15, False, 1e-8, 300)
+    assert default.ppr == retrieval_settings.PPRSettings(0.15, False, 1e-8, 300)
     assert settings(default.env()) == default
     with pytest.raises(ConfigFailure, match="requires semantic_ppr"):
         settings({"AGENT_RETRIEVAL_MODE": "semantic",
@@ -99,7 +106,7 @@ def test_settings_defaults_and_round_trip():
     ([1 + 2e-15, 1], [1, 0]),
 ])
 def test_rank_normalization(scores, expected):
-    np.testing.assert_array_equal(ranking.rank_normalize(scores), expected)
+    np.testing.assert_array_equal(retrieval_ranking.rank_normalize(scores), expected)
 
 
 @pytest.mark.parametrize("adjacency,root,weighted,rho", [
@@ -110,8 +117,8 @@ def test_rank_normalization(scores, expected):
     ([[], [], [0]], 2, False, 1),
 ])
 def test_ppr_matches_reference(adjacency, root, weighted, rho):
-    cache = ranking.PPRCache({"fine_adj": adjacency})
-    options = ranking.PPRSettings(restart_probability=rho, use_edge_weights=weighted)
+    cache = retrieval_cache.PPRCache({"fine_adj": adjacency})
+    options = retrieval_settings.PPRSettings(restart_probability=rho, use_edge_weights=weighted)
     vector, trace = cache.get("fine", root, options)
     np.testing.assert_allclose(vector, reference(adjacency, root, rho, weighted), atol=1e-8, rtol=0)
     assert vector.dtype == np.float64 and not vector.flags.writeable
@@ -133,10 +140,10 @@ def test_ppr_matches_reference(adjacency, root, weighted, rho):
 ])
 def test_fusion_endpoints_and_hand_calculation(weight, expected, score_a, score_b, monkeypatch):
     data = {"fine_adj": [[], [], []]}
-    cache = ranking.PPRCache(data)
+    cache = retrieval_cache.PPRCache(data)
     info = {"iterations": 1, "residual_l1": 0.0}
     monkeypatch.setattr(cache, "get", lambda *_: (np.array([0.1, 0.6, 0.3]), info))
-    retrieval = ranking.Retrieval(data, ranking.RetrievalSettings(semantic_weight=weight), cache)
+    retrieval = retrieval_ranking.Retrieval(data, retrieval_settings.RetrievalSettings(semantic_weight=weight), cache)
     order, scores = retrieval.rank(0, "fine", "source", [2, 0, 1], [0.9, 0.8, 0.4].__getitem__, {})
     assert order == expected
     assert scores[0]["fusion_score"] == pytest.approx(score_a)
@@ -145,10 +152,10 @@ def test_fusion_endpoints_and_hand_calculation(weight, expected, score_a, score_
 
 def test_fusion_ties_and_zero_structure(monkeypatch):
     data = {"fine_adj": [[], [], []]}
-    cache = ranking.PPRCache(data)
+    cache = retrieval_cache.PPRCache(data)
     info = {"iterations": 1, "residual_l1": 0.0}
     monkeypatch.setattr(cache, "get", lambda *_: (np.array([0.0, 0.0, 1.0]), info))
-    retrieval = ranking.Retrieval(data, ranking.RetrievalSettings(semantic_weight=0.5), cache)
+    retrieval = retrieval_ranking.Retrieval(data, retrieval_settings.RetrievalSettings(semantic_weight=0.5), cache)
     order, _ = retrieval.rank(2, "fine", "a", [0, 2], [0.8, 0.8, 0.1].__getitem__, {})
     assert order == [0, 2]  # Fused tie falls back to semantic score.
     order, scores = retrieval.rank(2, "fine", "b", [1, 0], [0.8, 0.8, 0.1].__getitem__, {})
@@ -160,7 +167,7 @@ def test_fusion_ties_and_zero_structure(monkeypatch):
 
 def test_cache_isolation_and_task_retention(v45):
     data, config = v45
-    cache = ranking.PPRCache(data, max_entries=1)
+    cache = retrieval_cache.PPRCache(data, max_entries=1)
     options = settings(config).ppr
     first, trace = cache.get("fine", 0, options)
     assert trace["cache_status"] == "miss"
@@ -169,18 +176,18 @@ def test_cache_isolation_and_task_retention(v45):
     for level, seed, params in [
         ("coarse", 0, options),
         ("fine", 1, options),
-        ("fine", 1, ranking.PPRSettings(restart_probability=0.3)),
-        ("fine", 1, ranking.PPRSettings(tolerance=1e-10)),
-        ("fine", 1, ranking.PPRSettings(max_iterations=200)),
-        ("fine", 1, ranking.PPRSettings(use_edge_weights=True)),
+        ("fine", 1, retrieval_settings.PPRSettings(restart_probability=0.3)),
+        ("fine", 1, retrieval_settings.PPRSettings(tolerance=1e-10)),
+        ("fine", 1, retrieval_settings.PPRSettings(max_iterations=200)),
+        ("fine", 1, retrieval_settings.PPRSettings(use_edge_weights=True)),
     ]:
         _, trace = cache.get(level, seed, params)
         assert trace["cache_status"] == "miss"
-    another = ranking.PPRCache({**data, "manifest_hash": "different", "fine_adj": [[]] * 6})
+    another = retrieval_cache.PPRCache({**data, "manifest_hash": "different", "fine_adj": [[]] * 6})
     changed, trace = another.get("fine", 0, options)
     assert changed[0] == 1 and first[0] < 1 and trace["cache_status"] == "miss"
 
-    retrieval = ranking.Retrieval(data, settings(config), cache)
+    retrieval = retrieval_ranking.Retrieval(data, settings(config), cache)
     first_trace = {}
     retrieval.rank(0, "fine", "a", [1], lambda _: 0.0, first_trace)
     cache.get("fine", 1, options)
@@ -192,8 +199,8 @@ def test_cache_isolation_and_task_retention(v45):
 
 def test_concurrent_workers_compute_one_vector_per_key(v45, monkeypatch):
     data, config = v45
-    cache = ranking.PPRCache(data)
-    original = ranking.personalized_pagerank
+    cache = retrieval_cache.PPRCache(data)
+    original = retrieval_ppr.personalized_pagerank
     lock = Lock()
     calls = []
     barrier = Barrier(8)
@@ -243,7 +250,7 @@ def test_target_semantics_across_centers_and_granularities(v45, monkeypatch):
     assert expansion["returned"][0]["semantic_raw"] == fine["returned"][0]["semantic_raw"]
     assert final["target_id"] == 0 and all("ppr" not in row for row in trace)
     ppr_config = {**config, "AGENT_RETRIEVAL_MODE": "semantic_ppr"}
-    assert main.tool_schemas(CLASSES, config, mode="multi") == main.tool_schemas(
+    assert agent_protocol.tool_schemas(CLASSES, config, mode="multi") == agent_protocol.tool_schemas(
         CLASSES, ppr_config, mode="multi",
     )
 
@@ -255,7 +262,7 @@ def test_full_candidate_pool_ranked_before_k_and_each_center_keeps_k(v45):
     state["seen_fine"].append(1)
     state["first_seen_step"]["F:1"] = 0
     data["fine_adj"][1] = [2, 4]
-    retriever = ranking.Retrieval(data, settings(config))
+    retriever = retrieval_ranking.Retrieval(data, settings(config))
     calls = [call("search_neighbors", {
         "search": [["F:1", 1], ["C:0", 10], ["C:0", 1], ["F:0", 0]], "reason": "test",
     })]
@@ -293,7 +300,7 @@ def test_full_candidate_pool_ranked_before_k_and_each_center_keeps_k(v45):
 def test_coarse_ppr_uses_home_not_moved_center_and_supports_coarse_weights(v45):
     data, config = v45
     config["AGENT_RETRIEVAL_PPR_USE_EDGE_WEIGHTS"] = "true"
-    state = main.make_sample_state(data, 2, "coarse_only", CLASSES, config)
+    state = agent_context.make_sample_state(data, 2, "coarse_only", CLASSES, config)
     state["seen_coarse"].append(2)
     state["first_seen_step"]["C:2"] = 0
     _, _, (trace,) = execute(data, config, state, [call("search_neighbors", search("C:2", 10))])
@@ -341,8 +348,8 @@ def test_round_integration_obeys_permissions_and_allows_prediction(
     data, config = v45
     store = Store(tmp_path / "experiment.sqlite")
     store.save_task("sample", sample(data, config, mode=mode))
-    cache = ranking.PPRCache(data)
-    retrieval = ranking.Retrieval(data, settings(config), cache)
+    cache = retrieval_cache.PPRCache(data)
+    retrieval = retrieval_ranking.Retrieval(data, settings(config), cache)
     responses = [[call("search_neighbors", {
         "search": [[center, 1], [forbidden, 1]], "reason": "find evidence",
     })]]
@@ -359,8 +366,8 @@ def test_round_integration_obeys_permissions_and_allows_prediction(
         return native_response(next(pending)), "mock"
 
     monkeypatch.setattr(agent_loop, "request_model", respond)
-    schemas = main.tool_schemas(CLASSES, config, mode=mode)
-    status, _ = main.run_sample_turns(
+    schemas = agent_protocol.tool_schemas(CLASSES, config, mode=mode)
+    status, _ = agent_loop.run_sample_turns(
         store, "sample", data, config, CLASSES, schemas, one_token, retrieval=retrieval,
     )
     assert status == "submitted"
@@ -375,7 +382,7 @@ def test_round_integration_obeys_permissions_and_allows_prediction(
 def test_direct_prediction_and_empty_candidates_do_not_compute_ppr(v45, tmp_path, monkeypatch):
     data, config = v45
     data["fine_adj"][0] = []
-    retriever = ranking.Retrieval(data, settings(config))
+    retriever = retrieval_ranking.Retrieval(data, settings(config))
     state = sample(data, config, rounds=1)["state"]
     _, results, (trace,) = execute(data, config, state, [call("search_neighbors", search("F:0"))],
                                   retriever=retriever)
@@ -386,8 +393,8 @@ def test_direct_prediction_and_empty_candidates_do_not_compute_ppr(v45, tmp_path
     store.save_task("sample", task)
     prediction = call("predict", {"prediction": "a", "reason": "enough"})
     monkeypatch.setattr(agent_loop, "request_model", lambda *_: (native_response([prediction]), "mock"))
-    main.handle_round(store, "sample", task, data, config, CLASSES,
-                      main.tool_schemas(CLASSES, config, mode="multi"), one_token, retrieval=retriever)
+    agent_loop.handle_round(store, "sample", task, data, config, CLASSES,
+                      agent_protocol.tool_schemas(CLASSES, config, mode="multi"), one_token, retrieval=retriever)
     assert store.task("sample")["status"] == "submitted"
     assert not retriever.cache.transitions
 
@@ -408,8 +415,8 @@ def test_failure_is_persisted_without_semantic_fallback_or_graph_budget(
         data["vectors"]["coarse"][1, 0] = np.nan
     request = call("search_neighbors", search("C:0", 2))
     monkeypatch.setattr(agent_loop, "request_model", lambda *_: (native_response([request]), "mock"))
-    main.handle_round(store, "sample", task, data, config, CLASSES,
-                      main.tool_schemas(CLASSES, config, mode="multi"), one_token)
+    agent_loop.handle_round(store, "sample", task, data, config, CLASSES,
+                      agent_protocol.tool_schemas(CLASSES, config, mode="multi"), one_token)
     saved = store.task("sample")
     assert saved["status"] == "data_failure" and saved["failure_code"] == failure
     assert saved["state"]["counts"]["graph_tool_calls"] == 0 and saved["active"] is None
@@ -430,7 +437,8 @@ def test_failure_is_persisted_without_semantic_fallback_or_graph_budget(
     ("revision", "model revision does not match"),
 ])
 def test_ready_embedding_artifacts_require_shared_space(v45, tmp_path, problem, error):
-    from experiment_io import VERSION, file_hash
+    from multigrain.infra.files import file_hash
+    from multigrain.version import VERSION
 
     data, _ = v45
     files = []
@@ -470,16 +478,16 @@ def test_ready_embedding_artifacts_require_shared_space(v45, tmp_path, problem, 
         "artifacts": [{"path": path, "sha256": file_hash(tmp_path / path)} for path in files],
     })
     if error is None:
-        loaded = main.load_search_data(tmp_path)
+        loaded = graph_artifacts.load_search_data(tmp_path)
         for level in ("fine", "coarse"):
             np.testing.assert_array_equal(loaded["vectors"][level], data["vectors"][level])
     else:
         with pytest.raises(ValueError, match=error):
-            main.load_search_data(tmp_path)
+            graph_artifacts.load_search_data(tmp_path)
 
 
 def test_v45_run_rejects_existing_v41_id_before_writing(v45, tmp_path):
-    from experiment_io import file_hash
+    from multigrain.infra.files import file_hash
 
     _, config = v45
     config.update(_base=str(tmp_path), EXPERIMENT_ROOT="runs", AGENT_MODEL_MODE="api",
@@ -494,7 +502,7 @@ def test_v45_run_rejects_existing_v41_id_before_writing(v45, tmp_path):
     manifest.write_text('{"algorithm":"multigrain-agent-v4.1"}', encoding="utf-8")
     before = (file_hash(db), file_hash(manifest))
     with pytest.raises(ConfigFailure, match="Choose a new experiment ID"):
-        main.run(config)
+        experiment_runner.run(config)
     assert (file_hash(db), file_hash(manifest)) == before
     assert not (folder / "launches.jsonl").exists()
 
@@ -529,9 +537,9 @@ def test_strict_top_five_records_references_without_refilling(v45, seen):
 
 def test_equal_weight_two_candidate_reversal_uses_semantic_tiebreaker(monkeypatch):
     options = settings({})
-    cache = ranking.PPRCache({"fine_adj": [[], []]})
+    cache = retrieval_cache.PPRCache({"fine_adj": [[], []]})
     monkeypatch.setattr(cache, "get", lambda *_: (np.array([0.1, 0.9]), {"iterations": 1, "residual_l1": 0}))
-    retrieval = ranking.Retrieval({}, options, cache)
+    retrieval = retrieval_ranking.Retrieval({}, options, cache)
     order, scores = retrieval.rank(0, "fine", "source", [1, 0], [0.9, 0.1].__getitem__, {})
     assert order == [0, 1]
     assert [score["fusion_score"] for score in scores.values()] == [0.5, 0.5]
@@ -541,5 +549,27 @@ def test_equal_weight_two_candidate_reversal_uses_semantic_tiebreaker(monkeypatc
 def test_modes_have_identical_schema_and_initial_evidence(v45, mode):
     data, config = v45
     semantic = {**config, "AGENT_RETRIEVAL_MODE": "semantic"}
-    assert main.tool_schemas(CLASSES, semantic, mode=mode) == main.tool_schemas(CLASSES, config, mode=mode)
+    assert agent_protocol.tool_schemas(CLASSES, semantic, mode=mode) == agent_protocol.tool_schemas(CLASSES, config, mode=mode)
     assert sample(data, config, mode)["state"] == sample(data, semantic, mode)["state"]
+
+
+def test_completed_source_is_restored_from_sqlite_and_other_operation_stays_available(v45, tmp_path):
+    data, config = v45
+    state = sample(data, config, rounds=1)["state"]
+    final, _, _ = execute(data, config, state, [call("search_neighbors", search("C:0", 1))])
+    path = tmp_path / "experiment.sqlite"
+    store = Store(path)
+    store.save_task("fixture", {"status": "running", "state": final})
+    store.db.close()
+    resumed_store = Store(path, initialize=False)
+    recovered = resumed_store.task("fixture")["state"]
+    resumed_store.db.close()
+    recovered["counts"]["model_rounds"] += 1
+    _, results, trace = execute(data, config, recovered, [
+        call("search_neighbors", search("c:0", 9)),
+        call("expand_community", search("C:0", 2), id="members"),
+    ])
+    assert results[0]["by_source"][0]["status"] == "duplicate_source_query"
+    assert trace[0]["execution_attempts"] == 0
+    assert results[1]["by_source"][0]["status"] == "ok"
+    assert refs(results[1]["by_source"][0]) == ["F:0", "F:1"]

@@ -2,7 +2,7 @@
 from pathlib import Path
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from experiment_io import file_hash,read_json,write_json
+from multigrain.infra.files import file_hash, read_json, write_json
 
 
 def main():

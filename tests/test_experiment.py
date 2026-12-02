@@ -8,13 +8,24 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import main
-from multigrain.agent import loop as agent_loop
-from multigrain.experiment import plan as experiment_plan, runner
+import multigrain.agent.context as agent_context
+import multigrain.agent.loop as agent_loop
+import multigrain.agent.prompts as agent_prompts
+import multigrain.agent.protocol as agent_protocol
+import multigrain.agent.state as agent_state
+import multigrain.experiment.plan as experiment_plan
+import multigrain.experiment.runner as experiment_runner
+from multigrain.experiment import runner
 from multigrain.infra import config as infra_config
-from build_coarse_graph import chunk_ranges, load_raw_graph, make_coarse, summarize_pack
-from evaluate import evaluate_rows
-from experiment_io import Store, request_model, usage_for, write_jsonl
+from multigrain.graph.coarsening import make_coarse
+from multigrain.graph.dataset import load_raw_graph
+from multigrain.graph.embeddings import chunk_ranges
+from multigrain.graph.summarization import summarize_pack
+from multigrain.evaluation.evaluate import evaluate_rows
+from multigrain.infra.files import write_jsonl
+from multigrain.infra.llm import request_model
+from multigrain.infra.storage import Store
+from multigrain.infra.usage import usage_for
 
 
 @pytest.fixture
@@ -106,7 +117,7 @@ def test_stratified_plan_has_exact_size_coverage_and_fixed_order():
 
 
 def test_fixed_plan_validation_and_resume(tmp_path):
-    from experiment_io import write_json
+    from multigrain.infra.files import write_json
 
     cache = tmp_path / "experiment"
     store = Store(cache / "experiment.sqlite")
@@ -122,7 +133,7 @@ def test_fixed_plan_validation_and_resume(tmp_path):
     }
     raw = {"graph_sha256": "graph-v1", "paper_id_to_fine": {"p0": 0, "p1": 1, "p2": 2}}
     data = {"raw": raw, "coarse": {"dataset": "toy"}}
-    _, rows, sources = main.load_evaluation_labels(c, raw)
+    _, rows, sources = experiment_plan.load_evaluation_labels(c, raw)
     plan = {
         "schema_version": 1,
         "dataset": "toy",
@@ -134,22 +145,22 @@ def test_fixed_plan_validation_and_resume(tmp_path):
         "paper_ids": ["p2", "p1"],
     }
     with pytest.raises(ValueError, match="outside"):
-        main.select_plan_targets(
+        experiment_plan.select_plan_targets(
             dict(plan, paper_ids=["p1", "p0"]), rows, "toy", "graph-v1", sources
         )
     with pytest.raises(ValueError, match="label/split version"):
-        main.select_plan_targets(plan, rows, "toy", "graph-v1", {})
+        experiment_plan.select_plan_targets(plan, rows, "toy", "graph-v1", {})
     train_plan = dict(plan, split="train", size=1, paper_ids=["p0"])
-    assert main.select_plan_targets(train_plan, rows, "toy", "graph-v1", sources) == [rows[0]]
+    assert experiment_plan.select_plan_targets(train_plan, rows, "toy", "graph-v1", sources) == [rows[0]]
     with pytest.raises(ValueError, match="outside"):
-        main.select_plan_targets(dict(train_plan, paper_ids=["p1"]), rows, "toy", "graph-v1", sources)
+        experiment_plan.select_plan_targets(dict(train_plan, paper_ids=["p1"]), rows, "toy", "graph-v1", sources)
     write_json(tmp_path / "plan.json", plan)
-    fixed = main.freeze_inputs(c, data, cache, store)
+    fixed = experiment_plan.freeze_inputs(c, data, cache, store)
     assert [row["fine_id"] for row in fixed["targets"]] == [2, 1]
-    assert main.freeze_inputs(c, data, cache, store) == fixed
+    assert experiment_plan.freeze_inputs(c, data, cache, store) == fixed
     write_json(tmp_path / "plan.json", dict(plan, paper_ids=["p1", "p2"]))
     with pytest.raises(ValueError, match="Target plan changed"):
-        main.freeze_inputs(c, data, cache, store)
+        experiment_plan.freeze_inputs(c, data, cache, store)
 
 
 def call(name, args, id="call_1", index=0):
@@ -198,10 +209,10 @@ def one_token(*args, **kwargs):
 
 def pack(data, config, calls, state=None, counter=one_token):
     if state is None:
-        state = main.make_sample_state(data, 0, "multi", CLASSES, config)
+        state = agent_context.make_sample_state(data, 0, "multi", CLASSES, config)
         state["counts"]["model_rounds"] = 1
-    schemas = main.tool_schemas(CLASSES, config, mode=state["mode"])
-    return main.pack_tool_batch(data, state, {}, calls, config, counter, schemas)
+    schemas = agent_protocol.tool_schemas(CLASSES, config, mode=state["mode"])
+    return agent_context.pack_tool_batch(data, state, {}, calls, config, counter, schemas)
 
 
 def names(tools):
@@ -213,18 +224,18 @@ def refs(row):
 
 
 def native_response(calls, **fields):
-    return {"choices": [{"finish_reason": "tool_calls", "message": main.assistant_message(fields, calls)}],
+    return {"choices": [{"finish_reason": "tool_calls", "message": agent_protocol.assistant_message(fields, calls)}],
             "usage": {"prompt_tokens": 12, "completion_tokens": 3}}
 
 
 def sample(data, config, mode="multi", *, rounds=0):
-    state = main.make_sample_state(data, 0, mode, CLASSES, config)
+    state = agent_context.make_sample_state(data, 0, mode, CLASSES, config)
     state["counts"]["model_rounds"] = rounds
     return {"status": "running", "mode": mode, "target_id": 0, "repeat_id": 0, "state": state}
 
 
 def test_fine_only_has_no_community_signal(data, config):
-    state = main.make_sample_state(data, 0, "fine_only", CLASSES, config)
+    state = agent_context.make_sample_state(data, 0, "fine_only", CLASSES, config)
     final, results = pack(data, config, [call("search_neighbors", search("C:999"))], state)
     assert results[0]["by_source"][0]["status"] == "mode_forbidden"
     assert final["seen_coarse"] == [] and final["counts"]["graph_tool_calls"] == 0
@@ -237,8 +248,8 @@ def test_fine_only_has_no_community_signal(data, config):
     ("expand_community", {"queries": [{"community": "C:0", "k": 1}]}, "F:0"),
 ])
 def test_multi_allows_each_graph_action_on_first_round(data, config, name, args, expected):
-    state = main.make_sample_state(data, 0, "multi", CLASSES, config)
-    assert main.allowed(data, state, config)[0] == ["search_neighbors", "expand_community", "predict"]
+    state = agent_context.make_sample_state(data, 0, "multi", CLASSES, config)
+    assert agent_state.allowed(data, state, config)[0] == ["search_neighbors", "expand_community", "predict"]
     assert "Similarity: 1.000" in state["messages"][1]["content"]
     state["counts"]["model_rounds"] = 1
     final, results = pack(data, config, [call(name, args)], state)
@@ -271,7 +282,7 @@ def test_mixed_queries_validate_individually_and_reject_completed_source_next_ro
 
 
 def test_mixed_native_calls_keep_membership_and_duplicate_relation(data, config):
-    state = main.make_sample_state(data, 0, "multi", CLASSES, config)
+    state = agent_context.make_sample_state(data, 0, "multi", CLASSES, config)
     state["counts"]["model_rounds"] = 1
     state["seen_coarse"].append(1)
     state["first_seen_step"]["C:1"] = 0
@@ -294,7 +305,7 @@ def test_mixed_native_calls_keep_membership_and_duplicate_relation(data, config)
 
 
 def test_neighbors_keep_shared_edges_and_duplicate_feedback(data, config):
-    state = main.make_sample_state(data, 0, "multi", CLASSES, config)
+    state = agent_context.make_sample_state(data, 0, "multi", CLASSES, config)
     state["counts"]["model_rounds"] = 1
     state["seen_fine"].append(2)
     state["first_seen_step"]["F:2"] = 0
@@ -376,7 +387,7 @@ def test_empty_uses_budget_exhausted_and_skipped_do_not(data, config):
 
 
 def test_capacity_rollback_does_not_pollute_seen(data, config):
-    state = main.make_sample_state(data, 0, "fine_only", CLASSES, config)
+    state = agent_context.make_sample_state(data, 0, "fine_only", CLASSES, config)
     def count(history, tools, *, payload):
         assert history == payload["messages"] and tools == payload["tools"]
         return 100000 if any(m["role"] == "tool" for m in history) else 1
@@ -404,7 +415,7 @@ def test_capacity_keeps_delivered_prefix_and_releases_deferred_budget(data, conf
 
 def test_partial_response_commits_source_without_paging(data, config):
     data["fine_adj"][0] = [1, 2]
-    state = main.make_sample_state(data, 0, "fine_only", CLASSES, config)
+    state = agent_context.make_sample_state(data, 0, "fine_only", CLASSES, config)
     state["counts"]["model_rounds"] = 1
 
     def counter(history, *_args, **_kwargs):
@@ -428,8 +439,8 @@ def test_mixed_valid_prediction_skips_search_and_duplicate_same_prediction(data,
     monkeypatch.setattr(agent_loop, "request_model", lambda *_: (native_response(calls), "attempt"))
     task = sample(data, config)
     store = Store(tmp_path / "experiment.sqlite")
-    main.handle_round(store, "sample", task, data, config, CLASSES,
-                      main.tool_schemas(CLASSES, mode="multi"), one_token)
+    agent_loop.handle_round(store, "sample", task, data, config, CLASSES,
+                      agent_protocol.tool_schemas(CLASSES, mode="multi"), one_token)
     assert task["status"] == "submitted" and task["state"]["counts"]["graph_tool_calls"] == 0
     assert task["reason"] == "x" * 2000 and "evidence_ids" not in task
     assert [m["content"] for m in task["state"]["messages"][-3:]] == [
@@ -458,11 +469,11 @@ def test_initial_api_payload_keeps_evidence_and_allows_direct_prediction(
         return httpx.Response(200, json=native_response(calls, content="Exact text " * 300))
 
     monkeypatch.setattr(httpx, "post", post)
-    tools = main.tool_schemas(CLASSES, config, mode=mode)
+    tools = agent_protocol.tool_schemas(CLASSES, config, mode=mode)
     task = sample(data, config, mode)
     store = Store(tmp_path / "experiment.sqlite")
     store.pin("agent_protocol", "v4-fixture")
-    main.handle_round(store, f"0:{mode}:0", task, data, config, CLASSES, tools, one_token)
+    agent_loop.handle_round(store, f"0:{mode}:0", task, data, config, CLASSES, tools, one_token)
     assert task["status"] == "submitted" and task["state"]["counts"]["graph_tool_calls"] == 0
     assert task["state"]["messages"][-2]["content"] == "Exact text " * 300
     payload, = payloads
@@ -534,8 +545,8 @@ def test_ancillary_reason_never_rejects_a_valid_prediction(data, config, tmp_pat
     monkeypatch.setattr(httpx, "post", lambda *a, **k: httpx.Response(200, json=wire))
     task = sample(data, config)
     store = Store(tmp_path / "reason.sqlite")
-    main.handle_round(store, "t", task, data, config, CLASSES,
-                      main.tool_schemas(CLASSES, mode="multi"), one_token)
+    agent_loop.handle_round(store, "t", task, data, config, CLASSES,
+                      agent_protocol.tool_schemas(CLASSES, mode="multi"), one_token)
     assert task["status"] == "submitted"
     reason = args.get("reason")
     assert task["reason"] == (reason if isinstance(reason, str) else None)
@@ -627,7 +638,7 @@ def test_saved_response_reused_without_new_tokens(tmp_path, monkeypatch):
 
 
 def test_capacity_never_skips_overlarge_first_candidate(data, config):
-    state = main.make_sample_state(data, 0, "fine_only", CLASSES, config)
+    state = agent_context.make_sample_state(data, 0, "fine_only", CLASSES, config)
     state["seen_fine"].append(1)
     state["first_seen_step"]["F:1"] = 1
     state["counts"]["model_rounds"] = 1
@@ -646,7 +657,7 @@ def test_round_thirteen_can_query_and_fourteen_must_predict(data, config, tmp_pa
         config["AGENT_MODEL_MODE"] = "api"
     task = sample(data, config, "fine_only", rounds=12)
     payloads = []
-    schemas = main.tool_schemas(CLASSES, mode="fine_only")
+    schemas = agent_protocol.tool_schemas(CLASSES, mode="fine_only")
 
     def fake(store, c, prefix, key, step, generation, payload):
         payloads.append(payload)
@@ -656,18 +667,18 @@ def test_round_thirteen_can_query_and_fourteen_must_predict(data, config, tmp_pa
 
     monkeypatch.setattr(agent_loop, "request_model", fake)
     store = Store(tmp_path / "test.sqlite")
-    main.handle_round(store, "t", task, data, config, CLASSES, schemas, one_token)
+    agent_loop.handle_round(store, "t", task, data, config, CLASSES, schemas, one_token)
     assert task["status"] == "running" and task["state"]["counts"]["graph_tool_calls"] == 1
-    main.handle_round(store, "t", task, data, config, CLASSES, schemas, one_token)
+    agent_loop.handle_round(store, "t", task, data, config, CLASSES, schemas, one_token)
     if remote:
         assert task["active"]["generation"] == 1
-        main.handle_round(store, "t", task, data, config, CLASSES, schemas, one_token)
-        assert payloads[-1]["messages"] == payloads[-2]["messages"] + [{"role": "user", "content": main.RETRY_PROMPT}]
+        agent_loop.handle_round(store, "t", task, data, config, CLASSES, schemas, one_token)
+        assert payloads[-1]["messages"] == payloads[-2]["messages"] + [{"role": "user", "content": agent_prompts.RETRY_PROMPT}]
     assert names(payloads[0]["tools"]) == ["search_neighbors", "predict"]
     assert all(names(p["tools"]) == ["predict"] for p in payloads[1:])
     assert all(p["tool_choice"] == "required" for p in payloads)
     assert payloads[1]["messages"][-1]["role"] == "tool"
-    assert not any(m.get("content") == main.RETRY_PROMPT for m in task["state"]["messages"])
+    assert not any(m.get("content") == agent_prompts.RETRY_PROMPT for m in task["state"]["messages"])
     assert task["submit_trigger"] == "round_limit"
     assert task["status"] == "submitted" and task["state"]["counts"]["graph_tool_calls"] == 1
 
@@ -700,9 +711,9 @@ def test_invalid_batch_item_returns_normal_feedback_without_repair(data, config,
 
     monkeypatch.setattr(agent_loop, "request_model", fake)
     store = Store(tmp_path / "audit.sqlite")
-    schemas = main.tool_schemas(CLASSES, config, mode="multi")
+    schemas = agent_protocol.tool_schemas(CLASSES, config, mode="multi")
     for _ in range(2):
-        main.handle_round(store, "0:multi:0", task, data, config, CLASSES, schemas, one_token)
+        agent_loop.handle_round(store, "0:multi:0", task, data, config, CLASSES, schemas, one_token)
     assert len(received) == 2 and task["status"] == "submitted"
     first = json.loads(store.db.execute("SELECT data FROM events ORDER BY key").fetchone()[0])
     assert first["event_status"] == "tool_partial" and first["generation_index"] == 0
@@ -724,9 +735,9 @@ def test_invalid_batch_item_returns_normal_feedback_without_repair(data, config,
     ({"tool_calls":[{"id":"x","function":{"name":"predict","arguments":"[]"}}]}, "INVALID_ARGUMENT"),
     ({"tool_calls":[{"id":"x","function":{"name":"predict","arguments":"{}"}}]}, "INVALID_PREDICTION"),
     ({"tool_calls":[{"id":"x","function":{"name":"undisclosed","arguments":"{}"}}]}, "UNDISCLOSED_TOOL"),
-    (main.assistant_message({}, [call("predict", {"prediction":"a"}, id="a"),
+    (agent_protocol.assistant_message({}, [call("predict", {"prediction":"a"}, id="a"),
                                  call("predict", {"prediction":"b"}, id="b")]), "CONFLICTING_PREDICTIONS"),
-    (main.assistant_message({}, [call("search_neighbors", search("F:0"), id="a"),
+    (agent_protocol.assistant_message({}, [call("search_neighbors", search("F:0"), id="a"),
                                  call("predict", {"prediction":"a"}, id="a")]), "PROTOCOL_INVALID"),
 ])
 def test_unusable_output_repairs_once_then_stops(data, config, tmp_path, monkeypatch, first, code):
@@ -741,13 +752,13 @@ def test_unusable_output_repairs_once_then_stops(data, config, tmp_path, monkeyp
     config.update(AGENT_LLM_BASE_URL="http://localhost/v1", AGENT_MAX_HTTP_ATTEMPTS="1")
     store = Store(tmp_path / "audit.sqlite")
     task = sample(data, config)
-    tools = main.tool_schemas(CLASSES, config, mode="multi")
+    tools = agent_protocol.tool_schemas(CLASSES, config, mode="multi")
     for _ in range(2):
-        main.handle_round(store, "0:multi:0", task, data, config, CLASSES, tools, one_token)
+        agent_loop.handle_round(store, "0:multi:0", task, data, config, CLASSES, tools, one_token)
     assert len(received) == 2 and task["status"] == "protocol_failure" and task["failure_code"] == code
     assert task["state"]["counts"]["model_rounds"] == 1
     assert task["state"]["counts"]["graph_tool_calls"] == 0 and not task["state"]["neighbor_sent"]
-    assert received[1]["messages"] == received[0]["messages"] + [{"role":"user","content":main.retry_prompt(code)}]
+    assert received[1]["messages"] == received[0]["messages"] + [{"role":"user","content":agent_prompts.retry_prompt(code)}]
     assert task["state"]["messages"] == received[0]["messages"]
     assert received[1]["tools"] == received[0]["tools"]
     assert [r[0] for r in store.db.execute("SELECT rejected FROM requests ORDER BY generation")] == [1, 1]
@@ -786,7 +797,7 @@ def remote_config(tmp_path, monkeypatch):
 
 def test_evaluation_and_local_stage_never_open_remote_profile(remote_config, monkeypatch):
     import dotenv
-    from experiment_io import load_env
+    from multigrain.infra.config import load_env
 
     public, profile = remote_config
     parse = dotenv.dotenv_values
@@ -804,7 +815,9 @@ def test_private_fields_stay_out_of_requests_responses_and_snapshots(
     remote_config, tmp_path, monkeypatch
 ):
     import httpx
-    from experiment_io import load_env, public_config, request_model, usage_for
+    from multigrain.infra.config import load_env, public_config
+    from multigrain.infra.llm import request_model
+    from multigrain.infra.usage import usage_for
 
     public, _ = remote_config
     config = load_env(public, model_stage="AGENT")
@@ -847,7 +860,7 @@ def test_private_fields_stay_out_of_requests_responses_and_snapshots(
 
 
 def test_readable_configuration_rejects_api_key_field(tmp_path):
-    from experiment_io import load_env
+    from multigrain.infra.config import load_env
 
     (tmp_path / "experiment.env").write_text("AGENT_LLM_API_KEY=FAKE_TEST_SENTINEL_000000\n")
     with pytest.raises(ValueError, match="forbidden"):
@@ -855,7 +868,7 @@ def test_readable_configuration_rejects_api_key_field(tmp_path):
 
 
 def test_config_interpreter_path_preserves_venv_symlink(tmp_path):
-    from experiment_io import config_path
+    from multigrain.infra.config import config_path
 
     executable = tmp_path / "env/bin/python"
     executable.parent.mkdir(parents=True)
@@ -864,7 +877,7 @@ def test_config_interpreter_path_preserves_venv_symlink(tmp_path):
 
 
 def test_changing_secret_does_not_change_experiment_identity(remote_config):
-    from experiment_io import load_env, stage_fingerprint
+    from multigrain.infra.config import load_env, stage_fingerprint
 
     public, profile = remote_config
     original = profile.read_text()
@@ -931,7 +944,7 @@ def test_cached_and_unknown_cost_denominators_stay_separate():
 
 
 def test_readable_model_url_cannot_embed_credentials(tmp_path):
-    from experiment_io import load_env
+    from multigrain.infra.config import load_env
 
     (tmp_path / "experiment.env").write_text(
         "AGENT_LLM_BASE_URL=https://invalid.example/v1?key=FAKE_SENTINEL\n"
@@ -941,7 +954,8 @@ def test_readable_model_url_cannot_embed_credentials(tmp_path):
 
 
 def test_public_loopback_change_does_not_change_remote_dispatch(remote_config):
-    from experiment_io import load_env, model_connection
+    from multigrain.infra.config import load_env
+    from multigrain.infra.llm import model_connection
 
     public, _ = remote_config
     public.write_text(public.read_text() + "AGENT_LLM_BASE_URL=http://127.0.0.1:9999/v1\n")
@@ -950,7 +964,7 @@ def test_public_loopback_change_does_not_change_remote_dispatch(remote_config):
 
 
 def test_public_model_config_cannot_point_to_private_file(tmp_path):
-    from experiment_io import load_env
+    from multigrain.infra.config import load_env
 
     path = tmp_path / "experiment.env"
     path.write_text("MODEL_CONFIG_FILE=private/remote_api.env\n")
@@ -960,14 +974,14 @@ def test_public_model_config_cannot_point_to_private_file(tmp_path):
 
 def test_deepseek_relay_tool_round_trip(remote_config, tmp_path, monkeypatch):
     import httpx
-    from experiment_io import load_env
+    from multigrain.infra.config import load_env
 
     public, _ = remote_config
     config = load_env(public, model_stage="AGENT")
-    config["_cache_namespaces"] = {mode: f"fake_{mode}" for mode in sorted(main.MODES)}
+    config["_cache_namespaces"] = {mode: f"fake_{mode}" for mode in sorted(agent_prompts.MODES)}
     config["_probe_namespace"] = "fake_probe"
-    schemas = {mode: main.tool_schemas(CLASSES, config, mode=mode) for mode in main.MODES}
-    counter = main.TokenCounter(config)
+    schemas = {mode: agent_protocol.tool_schemas(CLASSES, config, mode=mode) for mode in agent_prompts.MODES}
+    counter = agent_context.TokenCounter(config)
     store = Store(tmp_path / "probe.sqlite")
     histories = {}
 
@@ -994,14 +1008,14 @@ def test_deepseek_relay_tool_round_trip(remote_config, tmp_path, monkeypatch):
         for i, instruction in enumerate(instructions):
             name = instruction.split()[1]
             args = json.loads(instruction.split("arguments: ", 1)[1])
-            assert payload["tools"] == (main.prediction_only(schemas[mode]) if name == "predict" else schemas[mode])
+            assert payload["tools"] == (agent_context.prediction_only(schemas[mode]) if name == "predict" else schemas[mode])
             args.pop("reason")
             output.append(call(name, args, id=f"call_{len(previous)}_{i}"))
         return httpx.Response(200, json=native_response(output, content="synthetic ordinary text"))
 
     monkeypatch.setattr(httpx, "get", lambda *a, **k: pytest.fail("unexpected /models request"))
     monkeypatch.setattr(httpx, "post", post)
-    main.verify_tool_capability(store, config, CLASSES, schemas, counter)
+    experiment_runner.verify_tool_capability(store, config, CLASSES, schemas, counter)
     assert sorted(map(len, histories.values())) == [2, 2, 2]
     capabilities = store.meta("remote_tool_capabilities")
     assert capabilities["batched_queries_verified"] and capabilities["predict_only_verified"]
@@ -1009,7 +1023,9 @@ def test_deepseek_relay_tool_round_trip(remote_config, tmp_path, monkeypatch):
 
 
 def test_low_thinking_rejects_unsupported_adapter(remote_config):
-    from experiment_io import ConfigFailure, configure_agent_low_thinking, load_env
+    from multigrain.infra.config import load_env
+    from multigrain.infra.errors import ConfigFailure
+    from multigrain.infra.llm import configure_agent_low_thinking
 
     public, _ = remote_config
     config = load_env(public, model_stage="AGENT")
@@ -1019,7 +1035,9 @@ def test_low_thinking_rejects_unsupported_adapter(remote_config):
 
 
 def test_deepseek_flags_ignored_thinking_toggle(remote_config):
-    from experiment_io import ConfigFailure, check_thinking_response, load_env
+    from multigrain.infra.config import load_env
+    from multigrain.infra.errors import ConfigFailure
+    from multigrain.infra.llm import check_thinking_response
 
     public, _ = remote_config
     config = load_env(public, model_stage="AGENT")
@@ -1041,7 +1059,7 @@ def test_eval_rejects_duplicate_truth_even_if_prediction_matches_last_row():
 
 def test_selective_evaluation_uses_consistent_read_snapshot(tmp_path, monkeypatch):
     from multigrain.evaluation import evaluate as evaluation
-    from experiment_io import digest, write_json
+    from multigrain.infra.files import digest, write_json
 
     labels = {"classes": CLASSES, "targets": [{"fine_id": t, "truth": "a"} for t in (0, 1, 2)]}
     store = Store(tmp_path / "experiment.sqlite")
@@ -1095,8 +1113,9 @@ def test_remote_retry_preserves_unknown_and_reports_cache_token_coverage(
     remote_config, tmp_path, monkeypatch
 ):
     import httpx
-    from experiment_io import ApiRateLimiter, load_env
-    from evaluate import token_summary
+    from multigrain.infra.config import load_env
+    from multigrain.infra.llm import ApiRateLimiter
+    from multigrain.evaluation.metrics import token_summary
 
     public, profile = remote_config
     profile.write_text(
@@ -1149,7 +1168,7 @@ def test_api_scheduler_concurrent_samples_preserve_tool_order_and_resume(
     import re
     from threading import Barrier
     import httpx
-    from experiment_io import api_runtime
+    from multigrain.infra.llm import api_runtime
 
     config.update(AGENT_MODEL_MODE="api", AGENT_MODEL_WORKERS="2", AGENT_MAX_MODEL_ROUNDS="2")
     config["_remote"] = {
@@ -1171,7 +1190,7 @@ def test_api_scheduler_concurrent_samples_preserve_tool_order_and_resume(
                 "mode": "fine_only",
                 "prediction": None,
                 "active": None,
-                "state": main.make_sample_state(data, target, "fine_only", CLASSES, config),
+                "state": agent_context.make_sample_state(data, target, "fine_only", CLASSES, config),
             },
         )
     rendezvous = Barrier(2, timeout=6)
@@ -1219,19 +1238,19 @@ def test_api_scheduler_concurrent_samples_preserve_tool_order_and_resume(
         "Client",
         lambda **kwargs: real_client(transport=httpx.MockTransport(mock_relay), **kwargs),
     )
-    schemas = {"fine_only": main.tool_schemas(CLASSES, config, mode="fine_only")}
+    schemas = {"fine_only": agent_protocol.tool_schemas(CLASSES, config, mode="fine_only")}
     with api_runtime(config, "AGENT") as runtime:
-        main.run_tasks(store, plan, data, runtime, CLASSES, schemas, one_token)
+        experiment_runner.run_tasks(store, plan, data, runtime, CLASSES, schemas, one_token)
     assert list(store.task_statuses().values()) == ["submitted", "submitted"]
     assert store.db.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 4
     assert store.db.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 4
     with api_runtime(config, "AGENT") as runtime:
-        main.run_tasks(store, plan, data, runtime, CLASSES, schemas, one_token)
+        experiment_runner.run_tasks(store, plan, data, runtime, CLASSES, schemas, one_token)
     assert store.db.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 4
 
 
 def test_duplicate_runner_cannot_acquire_stage_lock(tmp_path):
-    from experiment_io import StageBusy, process_lock
+    from multigrain.infra.concurrency import StageBusy, process_lock
 
     with process_lock(tmp_path):
         with pytest.raises(StageBusy, match="Another process"):
@@ -1243,7 +1262,8 @@ def test_lost_response_is_exported_as_unknown_even_after_retry(
     remote_config, tmp_path, monkeypatch
 ):
     import httpx
-    from experiment_io import RetryLater, load_env
+    from multigrain.infra.config import load_env
+    from multigrain.infra.errors import RetryLater
 
     public, _ = remote_config
     c = load_env(public, model_stage="AGENT")
@@ -1262,7 +1282,8 @@ def test_lost_response_is_exported_as_unknown_even_after_retry(
 
 
 def test_partial_usage_and_old_database_keep_independent_token_counts(tmp_path):
-    from experiment_io import dumps, normalize_usage
+    from multigrain.infra.files import dumps
+    from multigrain.infra.usage import normalize_usage
 
     raw = {"prompt_tokens": 12, "completion_tokens": 2, "prompt_cache_hit_tokens": 13}
     u = normalize_usage(raw)
@@ -1283,17 +1304,17 @@ def test_partial_usage_and_old_database_keep_independent_token_counts(tmp_path):
 
 
 def test_dynamic_tools_hide_exhausted_sources_independently(data, config):
-    state = main.make_sample_state(data, 0, "multi", CLASSES, config)
-    schemas = main.tool_schemas(CLASSES, config, mode="multi")
+    state = agent_context.make_sample_state(data, 0, "multi", CLASSES, config)
+    schemas = agent_protocol.tool_schemas(CLASSES, config, mode="multi")
     state["community_sent"]["0"] = [0, 1]
-    tools, _ = main.request_tools(data, state, config, schemas)
+    tools, _ = agent_state.request_tools(data, state, config, schemas)
     assert names(tools) == ["search_neighbors", "predict"]
     state["community_sent"].clear()
     state["neighbor_sent"].update({"fine:0": [1], "coarse:0": [1, 2]})
-    tools, _ = main.request_tools(data, state, config, schemas)
+    tools, _ = agent_state.request_tools(data, state, config, schemas)
     assert names(tools) == ["expand_community", "predict"]
     state["community_sent"]["0"] = [0, 1]
-    tools, _ = main.request_tools(data, state, config, schemas)
+    tools, _ = agent_state.request_tools(data, state, config, schemas)
     assert names(tools) == ["predict"]
 
 
@@ -1314,7 +1335,7 @@ def test_capacity_selects_predict_only_or_reports_failure(data, config, tmp_path
     config.update(AGENT_LLM_BASE_URL="http://localhost/v1", AGENT_MAX_HTTP_ATTEMPTS="1")
     task = sample(data, config, "fine_only")
     store = Store(tmp_path / "small.sqlite")
-    main.handle_round(store, "t", task, data, config, CLASSES, main.tool_schemas(CLASSES, mode="fine_only"), counter)
+    agent_loop.handle_round(store, "t", task, data, config, CLASSES, agent_protocol.tool_schemas(CLASSES, mode="fine_only"), counter)
     if predict_fits:
         assert names(actual[0]["tools"]) == ["predict"]
         assert len(actual[0]["messages"]) == 2 and task["submit_trigger"] == "context_replan"
@@ -1342,11 +1363,11 @@ def test_long_valid_history_that_cannot_fit_rolls_back_to_predict_only(data, con
     task = sample(data, config, "fine_only")
     original = copy.deepcopy(task["state"])
     store = Store(tmp_path / "long.sqlite")
-    tools = main.tool_schemas(CLASSES, mode="fine_only")
-    main.handle_round(store, "t", task, data, config, CLASSES, tools, counter)
+    tools = agent_protocol.tool_schemas(CLASSES, mode="fine_only")
+    agent_loop.handle_round(store, "t", task, data, config, CLASSES, tools, counter)
     assert task["state"]["messages"] == original["messages"] and task["state"]["counts"]["graph_tool_calls"] == 0
     assert task["state"]["force_submit_next"]
-    main.handle_round(store, "t", task, data, config, CLASSES, tools, counter)
+    agent_loop.handle_round(store, "t", task, data, config, CLASSES, tools, counter)
     assert names(calls[1]["tools"]) == ["predict"] and calls[1]["messages"] == original["messages"]
     assert task["status"] == "submitted"
     assert "full reason " * 1000 in store.db.execute(
@@ -1370,7 +1391,7 @@ def test_saved_round_survives_failed_transaction_and_resumes_without_duplicate_c
     store = Store(tmp_path / "resume.sqlite")
     store.pin("agent_protocol", "v4-fixture")
     task = sample(data, config, "fine_only")
-    schemas = main.tool_schemas(CLASSES, mode="fine_only")
+    schemas = agent_protocol.tool_schemas(CLASSES, mode="fine_only")
     saved = store.commit_step
     def fail_commit(key, task, event, **kwargs):
         with store.tx() as db:
@@ -1379,20 +1400,21 @@ def test_saved_round_survives_failed_transaction_and_resumes_without_duplicate_c
 
     monkeypatch.setattr(store, "commit_step", fail_commit)
     with pytest.raises(InterruptedError):
-        main.handle_round(store, "t", task, data, config, CLASSES, schemas, one_token)
+        agent_loop.handle_round(store, "t", task, data, config, CLASSES, schemas, one_token)
     monkeypatch.setattr(store, "commit_step", saved)
     assert store.db.execute("SELECT count(*) FROM events").fetchone()[0] == 0
     task = store.task("t")
     assert task["state"]["seen_fine"] == [0] and task["state"]["counts"]["graph_tool_calls"] == 0
-    main.handle_round(store, "t", task, data, config, CLASSES, schemas, one_token)
+    agent_loop.handle_round(store, "t", task, data, config, CLASSES, schemas, one_token)
     assert len(called) == 1 and usage_for(store.db, "t")["total_tokens"] == 15
     assert task["state"]["counts"]["graph_tool_calls"] == 1
     assert task["state"]["messages"][-2]["tool_calls"][0]["function"]["arguments"] == raw_args
 
 
 def test_historical_target_only_is_read_only_and_new_mode_is_rejected(data, config, tmp_path):
-    from evaluate import evaluate
-    from experiment_io import ConfigFailure, digest, write_json
+    from multigrain.evaluation.evaluate import evaluate
+    from multigrain.infra.errors import ConfigFailure
+    from multigrain.infra.files import digest, write_json
 
     config.update(_base=str(tmp_path), EXPERIMENT_ROOT=".", EXPERIMENT_ID="legacy", AGENT_MODES="target_only")
     folder = tmp_path / "legacy"
@@ -1410,7 +1432,7 @@ def test_historical_target_only_is_read_only_and_new_mode_is_rejected(data, conf
                "evaluation_input_sha256": digest(labels)})
     seq = store.meta("commit_seq")
     with pytest.raises(ConfigFailure, match="Invalid Stage 2 modes"):
-        main.run(config)
+        experiment_runner.run(config)
     result = evaluate(folder, {})
     assert result["summary_rows"][0]["end_to_end_accuracy"] == 1
     assert result["summary_rows"][0]["cites_target_n"] == 1
@@ -1424,8 +1446,9 @@ def test_v40_mocked_http_end_to_end_and_exports(data, config, tmp_path, monkeypa
     from contextlib import closing
 
     import httpx
-    from evaluate import evaluate
-    from experiment_io import ConfigFailure, digest, ordered_json, read_json, write_json
+    from multigrain.evaluation.evaluate import evaluate
+    from multigrain.infra.errors import ConfigFailure
+    from multigrain.infra.files import digest, ordered_json, read_json, write_json
 
     data["manifest_hash"] = "fixture-graph-artifact"
     config["AGENT_RETRIEVAL_MODE"] = retrieval_mode
@@ -1454,7 +1477,7 @@ def test_v40_mocked_http_end_to_end_and_exports(data, config, tmp_path, monkeypa
     monkeypatch.setattr(runner, "load_search_data", lambda *_: data)
     monkeypatch.setattr(experiment_plan, "load_evaluation_labels", lambda *_: (classes, rows, sources))
     with pytest.raises(ConfigFailure, match="Verified cache isolation"):
-        main.run(config)
+        experiment_runner.run(config)
     assert not (tmp_path / "runs").exists()
     report = {"mechanism": "deepseek_user_id", "deployment_sha256": "fixture-deployment",
               "provider_evidence": "Synthetic verification fixture, no live backend.",
@@ -1467,7 +1490,7 @@ def test_v40_mocked_http_end_to_end_and_exports(data, config, tmp_path, monkeypa
     config["AGENT_CACHE_ISOLATION_REPORT"] = "cache_fixture.json"
     write_json(tmp_path / "cache_fixture.json", dict(report, deployment_sha256="wrong"))
     with pytest.raises(ConfigFailure, match="does not verify"):
-        main.run(config)
+        experiment_runner.run(config)
     write_json(tmp_path / "cache_fixture.json", report)
     captured = []
     rollback = {}
@@ -1508,8 +1531,8 @@ def test_v40_mocked_http_end_to_end_and_exports(data, config, tmp_path, monkeypa
             rejected["choices"][0]["finish_reason"] = "length"
             rollback.update(before=payload, rejected_response=rejected)
             return httpx.Response(200, json=rejected)
-        if history[-1]["content"] == main.RETRY_PROMPT:
-            assert history == rollback["before"]["messages"] + [{"role": "user", "content": main.RETRY_PROMPT}]
+        if history[-1]["content"] == agent_prompts.RETRY_PROMPT:
+            assert history == rollback["before"]["messages"] + [{"role": "user", "content": agent_prompts.RETRY_PROMPT}]
             rollback["retry_request"] = payload
         return httpx.Response(200, json=native_response([
             call("predict", {"reason": "The retrieved category supports this prediction.",
@@ -1518,7 +1541,7 @@ def test_v40_mocked_http_end_to_end_and_exports(data, config, tmp_path, monkeypa
 
     real_client = httpx.Client
     monkeypatch.setattr(httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(relay), **kw))
-    assert main.run(config) == 0
+    assert experiment_runner.run(config) == 0
     folder = tmp_path / "runs/mock_v40"
     manifest = read_json(folder / "manifest.json")
     assert manifest["retrieval"]["mode"] == retrieval_mode
@@ -1526,7 +1549,7 @@ def test_v40_mocked_http_end_to_end_and_exports(data, config, tmp_path, monkeypa
     first = {}
     feedback = {}
     attempts_before_resume = len(captured)
-    assert main.run(config) == 0 and len(captured) == attempts_before_resume
+    assert experiment_runner.run(config) == 0 and len(captured) == attempts_before_resume
     assert read_json(folder / "manifest.json")["mode_namespaces"] == groups
     assert len(set(groups.values())) == 3 and all(
         group.startswith("v40_") and group.endswith(mode) for mode, group in groups.items()
@@ -1541,13 +1564,13 @@ def test_v40_mocked_http_end_to_end_and_exports(data, config, tmp_path, monkeypa
                 feedback.setdefault(mode, [x for x in payload["messages"] if x["role"] == "tool"])
         else:
             assert group.startswith(manifest["probe_namespace_prefix"] + "_")
-    assert set(first) == set(feedback) == set(main.MODES)
+    assert set(first) == set(feedback) == set(agent_prompts.MODES)
     with closing(Store(folder / "experiment.sqlite", initialize=False).db) as db:
         tasks = [json.loads(r[0]) for r in db.execute("SELECT data FROM tasks")]
-        assert Counter(t["mode"] for t in tasks) == dict.fromkeys(main.MODES, 4)
+        assert Counter(t["mode"] for t in tasks) == dict.fromkeys(agent_prompts.MODES, 4)
         assert all(t["status"] == "submitted" and t["reason"] for t in tasks)
         assert all(t["state"]["counts"]["model_rounds"] == 2 for t in tasks)
-        assert all(main.RETRY_PROMPT not in json.dumps(t["state"]["messages"]) for t in tasks)
+        assert all(agent_prompts.RETRY_PROMPT not in json.dumps(t["state"]["messages"]) for t in tasks)
         assert all("truncated_action" not in json.dumps(t["state"]["messages"]) for t in tasks)
         assert db.execute("SELECT COUNT(*) FROM requests WHERE rejected=1").fetchone()[0] == 1
         failure = json.loads(db.execute("SELECT data FROM failures").fetchone()[0])
@@ -1565,6 +1588,18 @@ def test_v40_mocked_http_end_to_end_and_exports(data, config, tmp_path, monkeypa
         }
     result = evaluate(folder, {})
     assert len(result["paired_rows"]) == 6 and len(result["normalized_rows"]) == 12
+    assert result["timing_schema_version"] == 1
+    assert all(r["terminal"]["coverage"] == 1 and r["independent_run_seconds"] is None
+               for r in result["tables"]["timing"])
+    for row in result["normalized_rows"]:
+        timing = row["timing"]
+        assert timing["sample_active_seconds"] > 0
+        assert sum(timing["phase_seconds"].values()) == pytest.approx(timing["sample_active_seconds"])
+        assert timing["phase_seconds"]["api_request_seconds"] > 0
+    timing_events = [json.loads(line) for line in (folder / "exports/timing.jsonl").read_text().splitlines()]
+    assert sum(r["kind"] == "sample" for r in timing_events) == 12
+    assert all(r["seconds"] is not None for r in timing_events)
+
     assert all(r["status"] == "submitted" and r["reason"] for r in result["normalized_rows"])
     exported = [json.loads(line) for line in (folder / "exports/requests.jsonl").read_text(encoding="utf-8").splitlines()]
     assert len(exported) == len(captured)
@@ -1583,9 +1618,9 @@ def test_v40_mocked_http_end_to_end_and_exports(data, config, tmp_path, monkeypa
     separate = dict(config, EXPERIMENT_ID="mock_v40_second", AGENT_REPEAT_IDS="0",
                     AGENT_CACHE_ISOLATION_REPORT="failed_cache_fixture.json")
     with pytest.raises(ConfigFailure, match="does not verify"):
-        main.run(separate)
+        experiment_runner.run(separate)
     separate["AGENT_ALLOW_SHARED_CACHE"] = "true"
-    assert main.run(separate) == 0
+    assert experiment_runner.run(separate) == 0
     second_folder = tmp_path / "runs/mock_v40_second"
     second = read_json(second_folder / "manifest.json")
     assert second["probe_namespace_prefix"] != manifest["probe_namespace_prefix"]

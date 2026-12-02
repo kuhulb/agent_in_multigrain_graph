@@ -1,7 +1,6 @@
 """V4.5 entry points share validated, public configuration."""
 
 from pathlib import Path
-import warnings
 
 import pytest
 import yaml
@@ -124,10 +123,13 @@ def test_no_run_without_explicit_notebook_authorization(tmp_path):
     assert not list(Path(tmp_path).iterdir())
 
 
-def test_every_legacy_example_setting_has_a_mapping():
-    root = yaml_config.REPOSITORY_ROOT
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
-        cfg = api.load_config(root / "experiment.env.example")
-    assert cfg.legacy_run_id == "cora_v45_semantic_ppr"
-    assert cfg.search.max_graph_tool_calls == 6
+def test_full_legacy_public_config_round_trips(tmp_path):
+    from multigrain.infra.config_keys import ENV_KEYS
+    cfg = api.load_config()
+    flat = cfg.engine()
+    source = tmp_path / "experiment.env"
+    # Round-trip every public field, including empty paths, lists and false values.
+    source.write_text("".join(f"{key}={flat[key]}\n" for key in ENV_KEYS.values()))
+    with pytest.warns(UserWarning, match="V4.5 semantics"):
+        migrated = api.load_config(source)
+    assert migrated.snapshot() == cfg.snapshot()

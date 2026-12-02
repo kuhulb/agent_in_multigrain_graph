@@ -6,7 +6,7 @@
 - NEVER open, cat, copy, search inside, archive or print private/**.
 - NEVER request, display or inspect private API settings, including credentials, remote endpoint and remote model ID, via environment dumps, debugger inspection, exception output or config snapshots.
 - Only the runtime for a stage set to api loads that stage's profile from private/remote_api.env. Evaluation and local model stages use public settings alone.
-- remote_api.env.example is a public template. The user maintains the actual remote settings in the protected file.
+- configs/remote_api.env.example is a public template. The user maintains the actual remote settings in the protected file.
 - Do not include private/, .env secrets, weights, caches, raw datasets or runtime databases in source deliverables.
 - Local model paths, names, loopback endpoints and generation settings in models.env are readable/editable. The stage selectors are GRAPH_MODEL_MODE and AGENT_MODEL_MODE, each local or api.
 - Keep tests and fixture products under tests/ or reports/. Do not modify other users' jobs or services.

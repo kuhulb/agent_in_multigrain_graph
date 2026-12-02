@@ -22,8 +22,8 @@ from multigrain.infra.config import (
     record_launch,
     stage_fingerprint,
 )
-from multigrain.infra.errors import RetryLater
-from multigrain.infra.files import digest, file_hash, read_json, write_json
+from multigrain.infra.errors import ConfigFailure, RetryLater
+from multigrain.infra.files import digest, file_hash, read_json, redact, write_json
 from multigrain.infra.llm import api_runtime
 from multigrain.infra.storage import Store
 from multigrain.infra.usage import usage_for
@@ -37,22 +37,31 @@ def build(c):
         raise ValueError("This experiment requires L2 normalization")
     folder = config_path(c, "GRAPH_OUTPUT_ROOT") / c["GRAPH_BUILD_ID"]
     with process_lock(folder):
-        store = Store(folder / "build.sqlite")
-        store.pin("config", stage_fingerprint(c, "build"))
-        record_launch(folder, c, "build")
-        store.recover_sent()
+        manifest_path = folder / "build_manifest.json"
+        existing = read_json(manifest_path) if manifest_path.is_file() else {}
+        fingerprint = stage_fingerprint(c, "build")
+        if existing.get("status") == "ready" and existing.get("graph_config_hash") != fingerprint:
+            raise ConfigFailure("Ready graph fingerprint differs; choose a new build ID")
         raw = load_raw_graph(config_path(c, "DATA_DIR"))
-        store.pin("graph_sha256", raw["graph_sha256"])
-        store.pin("louvain_binary", file_hash(config_path(c, "GRAPH_LOUVAIN_BYTECODE")))
-        if (folder / "build_manifest.json").exists() and read_json(
-            folder / "build_manifest.json"
-        ).get("status") == "ready":
-            for artifact in read_json(folder / "build_manifest.json")["artifacts"]:
-                if file_hash(folder / artifact["path"]) != artifact["sha256"]:
+        if existing.get("status") == "ready":
+            if existing.get("source_graph_sha256") != raw["graph_sha256"]:
+                raise ConfigFailure("Ready graph source differs; choose a new build ID")
+            for artifact in existing["artifacts"]:
+                path = (folder / artifact["path"]).resolve()
+                if not path.is_relative_to(folder.resolve()) or file_hash(path) != artifact["sha256"]:
                     raise ValueError("Ready artifact checksum mismatch")
             print("ALREADY_READY", folder)
             return folder
-        write_json(folder / "build_config.json", public_config(c))
+        store = Store(folder / "build.sqlite")
+        store.pin("config", fingerprint)
+        record_launch(folder, c, "build")
+        store.recover_sent()
+        store.pin("graph_sha256", raw["graph_sha256"])
+        store.pin("louvain_binary", file_hash(config_path(c, "GRAPH_LOUVAIN_BYTECODE")))
+        snapshot = public_config(c)
+        if c.get("_public_snapshot") is not None:
+            snapshot["effective_config"] = redact(c["_public_snapshot"])
+        write_json(folder / "build_config.json", snapshot)
         write_json(folder / "artifacts/raw_graph.json", raw)
         manifest = {
             "status": "building",
@@ -213,6 +222,9 @@ def build_with_recovery(c, build_fn):
 
             folder = config_path(c, "GRAPH_OUTPUT_ROOT") / c["GRAPH_BUILD_ID"]
             with process_lock(folder):
+                manifest_path = folder / "build_manifest.json"
+                if manifest_path.is_file() and read_json(manifest_path).get("status") == "ready":
+                    raise
                 store = Store(folder / "build.sqlite")
                 store.failure(
                     owner="build",
@@ -224,9 +236,3 @@ def build_with_recovery(c, build_fn):
                 store.export(folder / "debug/exports")
             raise
     raise RetryLater("Build recovery allowance exhausted")
-
-
-def main():
-    from multigrain.cli import legacy_main
-
-    legacy_main('build')

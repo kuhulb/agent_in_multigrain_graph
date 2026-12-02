@@ -78,7 +78,7 @@ def experiment_folder(experiment=None, config=None):
     value = experiment or cfg.evaluation["experiment_dir"]
     if value:
         path = Path(value).expanduser()
-        if path.is_absolute() or len(path.parts) > 1 or (path / "manifest.json").is_file():
+        if path.is_absolute() or len(path.parts) > 1 or (cfg.base / path / "manifest.json").is_file():
             return (cfg.base / path).resolve() if not path.is_absolute() else path.resolve()
         if not ID_PATTERN.fullmatch(str(value)):
             raise ConfigFailure("Invalid experiment ID")
