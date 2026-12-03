@@ -85,20 +85,6 @@ def query(data, state, start, call, args, c, step, retrieval, trace, limit=None)
         )
     result_level = "fine" if expand else level
     trace["granularity"] = result_level
-    home = start["home_id"]
-    # Use the round's original state so coarse results in this batch cannot allow fine searches yet.
-    if (
-        mode == "multi" and not start["coarse_search_attempted"]
-        and (result_level != "coarse" or node != home)
-        and data["coarse_adj"][home]
-    ):
-        action = "expand" if expand else "search"
-        raise CallError(
-            "initial_coarse_search_required",
-            f"Cannot {action} {src} yet. First search the neighbors of the target coarse-grained node C:{home} "
-            f'with search_neighbors, for example [["C:{home}", {k}]]. '
-            "Continue with other searches in a later round after receiving those results.",
-        )
     progress, progress_key = source_progress(state, level, node, expand)
     if progress_key in progress:
         raise CallError("duplicate_source_query", f"{src} was already queried with this tool. Choose another source or predict.")

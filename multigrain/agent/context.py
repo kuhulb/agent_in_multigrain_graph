@@ -268,7 +268,7 @@ def pack_tool_batch(data, start, assistant, calls, c, counter, schemas, *, repea
                     result["spent"]["center_queries"] += call["name"] == "search_neighbors"
                     result["spent"]["evidence_chars"] += sum(len(e["text"]) for e in new)
                 counts = state["counts"]
-                if row["status"] in ("invalid_center", "invalid_args", "mode_forbidden", "initial_coarse_search_required"):
+                if row["status"] in ("invalid_center", "invalid_args", "mode_forbidden"):
                     counts["invalid_queries"] += 1
                 elif row["status"] == "duplicate_source_query":
                     counts["duplicate_queries"] += 1

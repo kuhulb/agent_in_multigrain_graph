@@ -229,7 +229,6 @@ def test_target_semantics_across_centers_and_granularities(v45, monkeypatch):
     config["AGENT_MULTI_MAX_FINE_QUERIES"] = "3"
     monkeypatch.setattr(ranker, "PPRCache", lambda *_: pytest.fail("semantic mode created PPR"))
     state = sample(data, config, rounds=1)["state"]
-    state["coarse_search_attempted"] = True
     state["seen_fine"].extend([1, 3])
     state["seen_coarse"].append(1)
     state["first_seen_step"].update({"F:1": 0, "F:3": 0, "C:1": 0})
@@ -261,7 +260,6 @@ def test_full_candidate_pool_ranked_before_k_and_each_center_keeps_k(v45):
     data, config = v45
     config["AGENT_RETRIEVAL_SEMANTIC_WEIGHT"] = "0.2"
     state = sample(data, config, rounds=1)["state"]
-    state["coarse_search_attempted"] = True
     state["seen_fine"].append(1)
     state["first_seen_step"]["F:1"] = 0
     data["fine_adj"][1] = [2, 4]
@@ -385,7 +383,6 @@ def test_round_integration_obeys_permissions_and_allows_prediction(
 def test_direct_prediction_and_empty_candidates_do_not_compute_ppr(v45, tmp_path, monkeypatch):
     data, config = v45
     data["fine_adj"][0] = []
-    data["coarse_adj"][0] = {}
     retriever = retrieval_ranking.Retrieval(data, settings(config))
     state = sample(data, config, rounds=1)["state"]
     _, results, (trace,) = execute(data, config, state, [call("search_neighbors", search("F:0"))],
@@ -439,7 +436,6 @@ def test_later_ppr_failure_rolls_back_a_successful_fine_source(v45, tmp_path, mo
     data, config = v45
     data["vectors"]["coarse"][1, 0] = np.nan
     task = sample(data, config)
-    task["state"]["coarse_search_attempted"] = True
     store = Store(tmp_path / "experiment.sqlite")
     store.save_task("sample", task)
     request = call("search_neighbors", {"search": [["F:0", 1], ["C:0", 1]], "reason": "Test rollback"})
@@ -544,7 +540,6 @@ def test_strict_top_five_records_references_without_refilling(v45, seen):
     data["fine_adj"] = [[1, 2, 3, 3, 4, 5, 6, 7, 8]] + [[]] * 8
     data["mapping"].extend([0, 0, 0])
     state = sample(data, config, rounds=1)["state"]
-    state["coarse_search_attempted"] = True
     state["seen_fine"].extend(seen)
     state["first_seen_step"].update({f"F:{n}": 0 for n in seen})
     final, results, (trace,) = execute(data, config, state,
